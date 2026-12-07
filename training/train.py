@@ -11,15 +11,14 @@ import shutil
 import importlib
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from torch.utils.data import DataLoader
 from sdd_dataset import *
-from sdd_dataset import SCALE_FACTOR, AGENT_TYPE_NAMES
+from sdd_dataset import SCALE_FACTOR
+import prior_study
 from torch.utils.tensorboard import SummaryWriter
 
-# Checkpoint selection -- the same rule in every version (keep them in sync): best_min_ade.pt and
+# Checkpoint selection: best_min_ade.pt and
 # best_min_fde.pt are chosen on minADE / minFDE over every validation trajectory (each counts once,
 # whatever its agent type) at the full prediction horizon, in pixels. VAL_SEED fixes the noise of
 # every validation pass, so two epochs are compared on the same draw; the training random stream
@@ -37,7 +36,7 @@ def full_horizon_sample_weighted(recorder, agent_type_lis, pred_len, metric_type
     return selection
 
 
-# Checkpoints -- the same rule in every version (keep them in sync): best_min_ade.pt and
+# Checkpoints: best_min_ade.pt and
 # best_min_fde.pt, chosen as described above, and last.pt, the resume point, written after every
 # validation. Each file is overwritten in place, so a run keeps exactly these three files. To
 # resume a stopped run, pass its last.pt to --checkpoint: weights, optimizer, scheduler, AMP
@@ -60,7 +59,7 @@ def save_checkpoint(path, model, optimizer, scheduler, scaler, args, epoch, epoc
         "args": {k: v for k, v in vars(args).items() if isinstance(v, (bool, int, float, str, type(None)))},
         # Which split chose this checkpoint, so a report can never claim a clean holdout for
         # weights that were selected on the test set
-        "select_split": "val" if str(getattr(args, "use_val_split", True)) == "True" else "test",
+        "select_split": "val" if flag_on(getattr(args, "use_val_split", True)) else "test",
         "val_videos": list(val_videos),
     }
     checkpoint.update(extra or {})
@@ -97,7 +96,7 @@ def restore_training_state(checkpoint, args, optimizer, scheduler, scaler, best_
     return start_epoch
 
 
-parser = argparse.ArgumentParser('HDGT Goal-CVAE Training - 3-Loss Architecture')
+parser = argparse.ArgumentParser('hdgt_full training')
 ##### Optimizer - Scheduler
 parser.add_argument('--lr', type=float, default=1e-4, help='learning rate')
 parser.add_argument('--weight_decay', type=float, default=1e-6, help='weight decay')
@@ -111,13 +110,17 @@ parser.add_argument('--num_prediction', type=int, default=20, help='number of tr
 #### Diffusion Parameters
 parser.add_argument('--diffusion_steps', type=int, default=100, help='diffusion timesteps')
 parser.add_argument('--diffusion_layers', type=int, default=6, help='transformer layers')
-parser.add_argument('--ddim_steps', type=int, default=20, help='DDIM steps for inference')
+parser.add_argument('--ddim_steps', type=int, default=20, help='DDIM steps of the K chains, in training (the chains the refiner and the ranker learn from) and at inference; must divide --diffusion_steps')
+
+#### The minimum-jerk prior (model.min_jerk_prior): each chain's path from the observed velocity to its goal
+parser.add_argument('--use_prior', type=str, default="True", help="the diffusion decoder denoises each chain's deviation from the minimum-jerk path to that chain's goal (in training the conditioning goal, which the goal curriculum moves from the true endpoint to the closest predicted goal), so the chains start at that path plus noise instead of pure noise; without the decoder (--use_diffusion False) these paths are the starting chains; without a goal predictor (no goal conditioning) the prior's goal is the true endpoint early in the goal curriculum and the observation's own endpoint (constant velocity) after it; False = pure noise (True/False)")
+parser.add_argument('--prior_damping', type=str, default="speed", choices=["speed", "type", "none"], help="how much the prior trusts the observed velocity, between the straight line to the goal (0) and the undamped minimum-jerk path (1): speed = by the agent's speed, type = by its agent type (both fitted on the training split before training, prior_study.py), none = undamped")
 
 #### Refiner Settings
 parser.add_argument('--use_refiner', type=str, default="True", help='refine the K chains (DiffusionRefiner) (True/False)')
 #### Components (every one can be switched off; GOAL ... RANKER below hold their settings)
 parser.add_argument('--use_goal_predictor', type=str, default="True", help='predict K goals that condition the K chains (--goal_predictor); False = no goals anywhere: the decoder, the refiner and the ranker see zero goals (True/False)')
-parser.add_argument('--use_diffusion', type=str, default="True", help='draw the K chains with the goal-conditioned diffusion decoder (DDIM); False = straight lines to the K goals (constant velocity without goals), which the refiner refines (True/False)')
+parser.add_argument('--use_diffusion', type=str, default="True", help='draw the K chains with the goal-conditioned diffusion decoder (DDIM); False = the K chains start as the prior (--use_prior), or else as straight lines to the K goals (constant velocity without goals), which the refiner refines (True/False)')
 parser.add_argument('--use_ranker', type=str, default="True", help='order the K chains with the RankNN ranker (its pick gives ADE/FDE); False = the chains keep the goal order, most likely goal first (True/False)')
 
 #### Model Architecture
@@ -141,15 +144,15 @@ parser.add_argument('--ddp_mode', type=str, default="False", help='DDP mode')
 parser.add_argument('--port', type=str, default="31243", help='DDP port')
 parser.add_argument('--amp', type=str, default="none", help='mixed precision: none, fp16, bf16')
 
-#### Goal Predictor (multimodal K-head; GOAL_HEAD_PLAN.md: Sinkhorn-balanced, repulsive, leashed heads)
+#### Goal predictor
 parser.add_argument('--goal_loss_weight', type=float, default=0.5, help='weight on the goal loss (the goal distribution\'s cross-entropy; mtp: the WTA regression)')
-parser.add_argument('--goal_detach_encoder', type=str, default="True", help='True = the goal predictor reads detached encoder features, so the goal loss trains only the goal predictor (as in hdgt_goal); False = the goal loss also trains the encoder, beside the diffusion and refiner losses')
+parser.add_argument('--goal_detach_encoder', type=str, default="True", help='True = the goal predictor reads detached encoder features, so the goal loss trains only the goal predictor; False = the goal loss also trains the encoder, beside the diffusion and refiner losses')
 parser.add_argument('--goal_curriculum_epochs', type=int, default=10, help='epochs to ramp oracle→predicted goal')
-parser.add_argument('--goal_predictor', type=str, default="heatmap", choices=["heatmap", "mtp"], help='heatmap = a goal distribution over a grid around each agent (map crop + reachability prior), the K goals picked from it (GOAL_HEATMAP_PLAN.md); mtp = hdgt_goal\'s K WTA heads (top-3 -> top-1), as older checkpoints')
+parser.add_argument('--goal_predictor', type=str, default="heatmap", choices=["heatmap", "mtp"], help='heatmap = a goal distribution over a grid around each agent (map crop + reachability prior), the K goals picked from it; mtp = K winner-takes-all goal heads (top-3 -> top-1 once the curriculum is done)')
 parser.add_argument('--goal_map_crop', type=str, default="True", help='heatmap: give the goal predictor a crop of the drawn shapes around the agent (grass, obstacle, forbidden for it, inside the image) (True/False)')
 parser.add_argument('--goal_reach_prior', type=str, default="True", help='heatmap: add a learned prior from each goal cell\'s travel distance around forbidden shapes (True/False)')
 parser.add_argument('--goal_grid_cells', type=int, default=61, help='heatmap: cells per side of the goal grid')
-parser.add_argument('--goal_grid_range', type=float, default=1.5, help='heatmap: the goal grid spans +- this x s_n around the constant-velocity endpoint')
+parser.add_argument('--goal_grid_range', type=float, default=1.5, help='heatmap: the goal grid spans +- this x s_n around its centre, the constant-velocity endpoint')
 parser.add_argument('--goal_heatmap_sigma', type=float, default=0.075, help='heatmap: std of the Gaussian training target around the true goal, s_n units')
 parser.add_argument('--goal_crop_cells', type=int, default=32, help='heatmap: cells per side of the map crop')
 parser.add_argument('--goal_hidden', type=int, default=128, help='heatmap: width of the goal predictor')
@@ -161,24 +164,18 @@ parser.add_argument('--goal_pick_reserve_alpha', type=float, default=0.25, help=
 parser.add_argument('--goal_pick_floor', type=float, default=0.5, help='heatmap, --goal_pick sinkhorn: each goal carries at least this / K of the probability')
 parser.add_argument('--goal_scale_min', type=float, default=0.2, help='global floor of the motion scale s_n (it scales the goal grid and the map crop), scaled units (0.2 = 10 px); a class\'s floor until the class has seen 50 agents')
 parser.add_argument('--goal_scale_class_frac', type=float, default=0.5, help='class floor of s_n = max(--goal_scale_min, this x the class\'s running mean GT displacement); 0 = no class floors')
-parser.add_argument('--goal_cond_noise', type=float, default=0.0, help='> 0: in training only, the goals the denoiser and the refiner are conditioned on get Gaussian noise of RMS this x s_n (against over-trusting the goals; not used for now); the denoiser endpoint penalty keeps the clean goal; inference unchanged; 0 = off')
+parser.add_argument('--goal_cond_noise', type=float, default=0.0, help='> 0: in training only, the goals the denoiser and the refiner are conditioned on get Gaussian noise of RMS this x s_n (against over-trusting the goals); the denoiser endpoint penalty keeps the clean goal; inference unchanged; 0 = off')
 
-#### Map nodes in the encoder graph (hdgt_map_gnn): on by default
-parser.add_argument('--use_map_nodes', type=str, default="True", help='add the grass/obstacle shapes to the encoder graph as map nodes: agents attend to them in every GNN layer, as in hdgt_map_gnn (True/False)')
+#### Map nodes in the encoder graph
+parser.add_argument('--use_map_nodes', type=str, default="True", help='add the grass/obstacle shapes to the encoder graph as map nodes: agents attend to them in every GNN layer (True/False)')
 
-#### Map penalties (map compliance), as hdgt_map_gnn: off by default, as in hdgt_goal_heatmap (which has none,
-#### whatever --use_map_nodes is); a part whose component is off does nothing
-parser.add_argument('--use_map_penalty', type=str, default="False", help='switch the three map penalties below together: True turns on the parts below that are True, False (default, as hdgt_goal_heatmap) turns them all off (True/False)')
-parser.add_argument('--goal_map_penalty', type=str, default="True", help='penalise goals inside a shape their agent may not enter (obstacles for everyone, grass for all but pedestrians): cost = weight x depth inside, linear, 0 outside; for the goal distribution, the expected depth under it (True/False)')
-parser.add_argument('--goal_map_penalty_weight', type=float, default=0.1, help='weight of --goal_map_penalty, in [0, 1]')
-parser.add_argument('--diffusion_map_penalty', type=str, default="True", help="penalise the denoiser's recovered paths inside such shapes, the same way (True/False)")
-parser.add_argument('--diffusion_map_penalty_weight', type=float, default=0.1, help='weight of --diffusion_map_penalty, in [0, 1]')
-parser.add_argument('--refiner_map_penalty', type=str, default="True", help='penalise the refined paths inside such shapes, the same way (True/False)')
-parser.add_argument('--refiner_map_penalty_weight', type=float, default=0.1, help='weight of --refiner_map_penalty, in [0, 1]')
-parser.add_argument('--map_penalty_gt_exempt', type=str, default="True", help="leave out, for each agent, the shapes its own GT path enters, so a penalty never pushes against the GT (True/False)")
+#### The map for the paths: the drawn shapes as inputs the decoder and the refiner learn from, as the
+#### goal predictor learns from its crop. Inputs only: no loss, no rule
+parser.add_argument('--decoder_map', type=str, default="True", help="the diffusion decoder sees the drawn shapes: it cross-attends to map tokens from a crop of the shapes around the agent (the goal predictor's crop, --path_map_cells cells per side), and each step gets its position and its exact distance and direction to the nearest shape the agent may not enter (shapes its observed track is inside count as allowed) (True/False)")
+parser.add_argument('--refiner_map', type=str, default="True", help="the refiner sees the drawn shapes: at every refinement step, each observed and refined point gets its exact distance and direction to the nearest shape the agent may not enter (True/False)")
+parser.add_argument('--path_map_cells', type=int, default=64, help="cells per side of the decoder's map crop: 8, 16, 32, 64 or 128 (the goal predictor's is --goal_crop_cells 32; paths clip shapes by a few pixels, so finer)")
 
-
-#### Ranker (hdgt_RankNN): orders the K chains (index 0 = the single-trajectory prediction)
+#### Ranker: orders the K chains (index 0 = the single-trajectory prediction)
 parser.add_argument('--ranker_loss_weight', type=float, default=0.5, help='weight on the ranker loss, applied once the goal curriculum is done (isolated: cannot affect the generator)')
 parser.add_argument('--clip_ranker_separately', type=str, default="True", help='clip each ranker\'s gradients on its own, max norm 1.0 / --ranker_models (True), or leave them unclipped (False); the rest of the model is always clipped on its own, never in one global clip')
 parser.add_argument('--ranker_lr', type=float, default=3e-4, help='ranker learning rate, its own parameter group (same warm-up and decay schedule as --lr)')
@@ -195,9 +192,8 @@ parser.add_argument('--bus_as_car', type=str, default="True", help="buses go thr
 #### Log
 parser.add_argument('--use_val_split', type=str, default="True", help='select checkpoints on the held-out VAL videos (True) instead of the test set (False, leaks)')
 parser.add_argument('--val_every_train_step', type=int, default=-1, help='validation frequency')
-parser.add_argument('--name', type=str, default="Hdgt_goal", help='experiment name')
+parser.add_argument('--name', type=str, default="Hdgt_full", help='experiment name')
 
-args = parser.parse_args()
 os.environ["DGLBACKEND"] = "pytorch"
 
 
@@ -263,8 +259,8 @@ def clip_grads(model, max_norm=1.0, clip_ranker=True):
     updates. With --ranker_models > 1 each ranker is clipped alone too, so one cannot shrink
     another's step; the ranker loss is the rankers' mean, so each one's gradient is 1/M of its
     own loss's, and clipping at max_norm / M clips that at max_norm, as for a single ranker.
-    The mtp goal heads stay in the rest, as in hdgt_RankNN. clip_ranker=False leaves the
-    rankers' gradients unclipped.
+    The mtp goal heads stay in the rest. clip_ranker=False leaves the rankers' gradients
+    unclipped.
     """
     m = model.module if hasattr(model, "module") else model
     own_goal = getattr(m, "goal_predictor_type", "mtp") == "heatmap" and getattr(m, "goal_predictor", None) is not None
@@ -363,7 +359,7 @@ def main():
     global_seed = int(args.port)
     
     print("=" * 80)
-    print("HDGT FULL MODEL (hdgt_full): goal distribution + diffusion + refiner + RankNN ranker")
+    print("HDGT FULL MODEL (hdgt_full): goal distribution + minimum-jerk prior + diffusion + refiner + RankNN ranker")
     print("=" * 80)
     print(f"GPU Count: {gpu_count}, Seed: {global_seed}")
     print(f"Coordinate Scale: {SCALE_FACTOR} (metrics in original pixels)")
@@ -377,21 +373,39 @@ def main():
                      f"reachability prior {on(args.goal_reach_prior)}; K goals picked by {args.goal_pick}")
     else:
         goal_desc = "K WTA heads (top-3 -> top-1)"
-    penalties = ([p for p in ("goal", "diffusion", "refiner") if flag_on(getattr(args, p + "_map_penalty"))]
-                 if flag_on(args.use_map_penalty) else [])
+    goal_grid = flag_on(args.use_goal_predictor) and args.goal_predictor == "heatmap"
+    if goal_grid:
+        goal_desc += "; grid centred on the constant-velocity endpoint"
+    prior_on = flag_on(args.use_prior)
+    if prior_on:
+        to = ("each chain's goal" if flag_on(args.use_goal_predictor)
+              else "the true endpoint, then the constant-velocity endpoint (goal curriculum)")
+        prior_desc = (f"the decoder denoises each chain's deviation from the path to {to}"
+                      if flag_on(args.use_diffusion) else f"the K chains start as the paths to {to}")
+    else:
+        prior_desc = "OFF (the decoder starts from pure noise)" if flag_on(args.use_diffusion) else "OFF"
+    if flag_on(args.use_diffusion):
+        diff_desc = f"ON, {args.ddim_steps} DDIM steps"
+    elif prior_on:
+        diff_desc = "OFF (the K chains start as the prior's paths)"
+    else:
+        diff_desc = "OFF (the K chains start as straight lines to the goals; constant velocity without goals)"
     print("COMPONENTS:")
     print(f"  Encoder: HDGT heterogeneous graph; map nodes {on(args.use_map_nodes)}")
+    print(f"  Prior (minimum jerk from the observed velocity to each goal, damping {args.prior_damping}): {prior_desc}")
     print(f"  Goal predictor (weight {args.goal_loss_weight}): {goal_desc}"
           f"{'' if flag_on(args.goal_detach_encoder) else '; also trains the encoder (--goal_detach_encoder False)'}")
-    print(f"  Diffusion decoder: {on(args.use_diffusion)}" + ("" if flag_on(args.use_diffusion) else
-          " (the K chains start as straight lines to the goals; constant velocity without goals)"))
+    print(f"  Diffusion decoder: {diff_desc}")
     print(f"  Refiner: {on(args.use_refiner)}")
     print(f"  Ranker: " + (f"{args.ranker_models} x TrajRankNN (map features {on(args.ranker_map)}, image "
                            + (f"{args.ranker_image_size} cells x {args.ranker_image_px:g} px" if flag_on(args.ranker_image) else "OFF")
                            + f"), loss weight {args.ranker_loss_weight} once the goal curriculum is done"
                            if flag_on(args.use_ranker) else "OFF (the chains keep the goal order)"))
-    print(f"  Map penalties: " + (", ".join(f"{p} (weight {getattr(args, p + '_map_penalty_weight')})" for p in penalties)
-                                  or "OFF") + (f"; GT-entered shapes exempt: {args.map_penalty_gt_exempt}" if penalties else ""))
+    dec_map = (("ON (map tokens of a " + f"{args.path_map_cells}x{args.path_map_cells} crop + point distances)"
+                if flag_on(args.decoder_map) else "OFF") if flag_on(args.use_diffusion) else "n/a (no decoder)")
+    ref_map = (("ON (point distances)" if flag_on(args.refiner_map) else "OFF") if flag_on(args.use_refiner)
+               else "n/a (no refiner)")
+    print(f"  Map for the paths (inputs, no loss): decoder {dec_map}; refiner {ref_map}")
     print(f"  Buses: {'through the car weights' if flag_on(args.bus_as_car) else 'their own weights'} (--bus_as_car)")
     print("=" * 80)
     print(args)
@@ -428,8 +442,7 @@ def main_worker(gpu, gpu_count, global_seed, args):
 
     snapshot_dir = None
     writer = None
-    # One "best" per selection rule — see the saver in run_model for what each
-    # rule is for. Threaded through run_model in the old best_val_loss slot.
+    # One "best" per selection rule (see the saver in run_model), threaded through run_model
     best_val_loss = {"min_ade": float('inf'), "min_fde": float('inf')}
     
     if global_rank == 0:
@@ -452,12 +465,11 @@ def main_worker(gpu, gpu_count, global_seed, args):
 
     model_module = importlib.import_module("model")
     
-    args.use_refiner = (args.use_refiner == "True")
-    args.use_val_split = (args.use_val_split == "True")
-    # Every switch as a bool: the loader reads use_map_nodes, bus_as_car and the image settings
-    for flag in ("use_map_nodes", "use_goal_predictor", "use_diffusion", "use_ranker", "use_map_penalty",
-                 "goal_map_penalty", "diffusion_map_penalty", "refiner_map_penalty", "map_penalty_gt_exempt",
-                 "ranker_map", "ranker_image", "bus_as_car", "goal_map_crop", "goal_reach_prior"):
+    # Every switch as a bool: the loader reads use_val_split, use_map_nodes, bus_as_car and the
+    # image settings
+    for flag in ("use_refiner", "use_val_split", "use_map_nodes", "use_goal_predictor", "use_diffusion",
+                 "use_ranker", "ranker_map", "ranker_image", "bus_as_car", "goal_map_crop", "goal_reach_prior",
+                 "decoder_map", "refiner_map", "use_prior"):
         setattr(args, flag, flag_on(getattr(args, flag)))
     if not args.use_ranker:
         # nothing reads them: the loader cuts no image patches
@@ -495,6 +507,14 @@ def main_worker(gpu, gpu_count, global_seed, args):
                                        "ranker_image_px", "ranker_models", "bus_as_car", "goal_map_crop",
                                        "goal_reach_prior", "goal_grid_cells", "goal_crop_cells", "goal_hidden")
                   if k in saved and saved[k] != getattr(args, k)}
+        # Absent in checkpoints from before these options: off
+        for k in ("decoder_map", "refiner_map", "use_prior"):
+            if flag_on(saved.get(k, False)) != flag_on(getattr(args, k)):
+                differ[k] = flag_on(saved.get(k, False))
+        if flag_on(args.decoder_map) and int(saved.get("path_map_cells", args.path_map_cells)) != args.path_map_cells:
+            differ["path_map_cells"] = saved["path_map_cells"]
+        if args.use_prior and saved.get("prior_damping", "speed") != args.prior_damping:
+            differ["prior_damping"] = saved.get("prior_damping", "speed")
         if differ:
             raise RuntimeError("the checkpoint was trained with other settings: resume it with "
                                + " ".join(f"--{k} {v}" for k, v in differ.items()))
@@ -502,6 +522,21 @@ def main_worker(gpu, gpu_count, global_seed, args):
         # The class floors' running statistics are not in the state_dict (see goal_scale_extra)
         if "goal_class_scale" in checkpoint:
             model.goal_class_scale.load(checkpoint["goal_class_scale"], checkpoint.get("goal_class_count"))
+
+    # The prior's damping, fitted on the training split before training (prior_study.py, CPU, about
+    # a minute) and written into the model: it is in the state_dict, so every checkpoint carries
+    # the values it was trained with, and a resumed run keeps its checkpoint's. With several GPUs
+    # only rank 0 fits: DistributedDataParallel copies rank 0's buffers to the others when it wraps
+    # the model
+    if checkpoint is None and args.use_prior and args.prior_damping != "none" and global_rank == 0:
+        print("Fitting the prior's damping on the training split (minimum jerk to the true endpoint) ...")
+        speed_rule, type_table, fit_lines = prior_study.fit_prior_damping(
+            train_dataloader.dataset, args.pred_len, batch_size=64, num_worker=args.num_worker)
+        model.prior_speed_damping.copy_(torch.tensor(speed_rule, dtype=torch.float32))
+        model.prior_type_damping.copy_(torch.tensor(type_table, dtype=torch.float32))
+        print("\n".join(fit_lines))
+        print(f"Prior damping: speed rule lambda = clamp({speed_rule[0]:.4f} x |v0| + {speed_rule[1]:.4f}, 0, 1); "
+              "type table " + ", ".join(f"{value:.2f}" for value in type_table))
 
     model = model.to(device, non_blocking=True)
     # The ranker is its own parameter group: its learning rate and weight decay never reach the
@@ -514,10 +549,9 @@ def main_worker(gpu, gpu_count, global_seed, args):
     optimizer = torch.optim.AdamW(groups, lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay)
     
     step_per_epoch = train_sample_num // args.batch_size // max(gpu_count, 1) + 1
-    total_steps = step_per_epoch * args.n_epoch
 
     # Built with the full warm-up; restore_training_state() moves it to where a resumed run stopped
-    scheduler = model_module.WarmupLinearSchedule(optimizer, step_per_epoch * args.warmup, total_steps)
+    scheduler = model_module.WarmupLinearSchedule(optimizer, step_per_epoch * args.warmup)
     
     
     if gpu_count > 1:
@@ -574,7 +608,7 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
     agent_type_lis = ["PEDESTRIAN", "BIKER", "CAR", "BUS", "CART", "SKATER"]
     metric_type_lis = ["ade", "fde", "min_ade", "min_fde"]
     
-    # Initialize recorders (3-LOSS: goal_cvae + diffusion + refiner)
+    # Fresh meters: the training losses, or the validation metrics
     recorder = make_recorder(agent_type_lis, length_lis, metric_type_lis)
     # Validation: the GOAL HEAD inputs of every batch (see the validation summary)
     goal_rows = []
@@ -657,14 +691,9 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                     total_loss, diffusion_loss, refiner_loss, goal_loss, goal_recon_loss, pred_indice_bool_type_lis, agent_types = model(data)
                     loss = total_loss
                 else:
-                    # Inference: returns (trajectories, type_masks, types)
+                    # Inference: returns (trajectories, type_masks, types); no losses
                     with torch.no_grad():
                         trajectories, pred_indice_bool_type_lis, agent_types = model(data)
-                    loss = torch.tensor(0.0, device=device)
-                    diffusion_loss = torch.tensor(0.0, device=device)
-                    refiner_loss = torch.tensor(0.0, device=device)
-                    goal_loss = torch.tensor(0.0, device=device)
-                    goal_recon_loss = torch.tensor(0.0, device=device)
 
             if is_train:
                 if not (torch.isnan(loss) or torch.isinf(loss)):
@@ -691,20 +720,17 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
             # Logging
             if global_rank == 0:
                 with torch.no_grad():
-                    recorder["loss"].update(loss.item(), num_of_sample)
-                    recorder["diffusion_loss"].update(diffusion_loss.item(), num_of_sample)
-                    recorder["refiner_loss"].update(refiner_loss.item(), num_of_sample)
-                    recorder["goal_loss"].update(goal_loss.item(), num_of_sample)
-                    recorder["goal_recon_loss"].update(goal_recon_loss.item(), num_of_sample)
-
-                    # Ranker and map penalties: stashed on the model rather than returned, so
-                    # forward()'s signature stays as train/test scripts expect. Training only.
+                    # The losses, training only. The ranker loss is stashed on the model rather
+                    # than returned, so forward()'s signature stays as train/test scripts expect
                     if is_train:
+                        recorder["loss"].update(loss.item(), num_of_sample)
+                        recorder["diffusion_loss"].update(diffusion_loss.item(), num_of_sample)
+                        recorder["refiner_loss"].update(refiner_loss.item(), num_of_sample)
+                        recorder["goal_loss"].update(goal_loss.item(), num_of_sample)
+                        recorder["goal_recon_loss"].update(goal_recon_loss.item(), num_of_sample)
                         _m = model.module if hasattr(model, 'module') else model
                         if getattr(_m, "last_ranker_loss", None) is not None:
                             recorder["ranker_loss"].update(_m.last_ranker_loss.item(), num_of_sample)
-                        for part, value in getattr(_m, "last_map_penalties", {}).items():
-                            recorder.setdefault(f"map_{part}", AverageMeter()).update(value.item(), num_of_sample)
                         # Goal-head terms, stashed the same way (see GOAL_LOG_KEYS)
                         goal_stats = {key: float(value) for key, value in (_m.last_goal_stats or {}).items()}
                         for key in GOAL_LOG_KEYS:
@@ -754,20 +780,19 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                             # Ranking quality at the full horizon. Chains arrive
                             # already sorted, so a chain's rank IS its index and
                             # the truly-best chain's index is its rank.
-                            if not is_train:
-                                ade_k = np.linalg.norm(
-                                    now_preds - now_labels[:, None], axis=-1).mean(-1) * SCALE_FACTOR
-                                rank_of_best = ade_k.argmin(1)
-                                n_ag = ade_k.shape[0]
-                                recorder["hit1"].update(
-                                    float((rank_of_best == 0).mean()) * 100.0, n_ag)
-                                recorder["meanrank"].update(
-                                    float(rank_of_best.mean()), n_ag)
-                                recorder["rank_top1_ade"].update(float(ade_k[:, 0].mean()), n_ag)
-                                recorder["rank_rand_ade"].update(float(ade_k.mean()), n_ag)
-                                recorder["rank_orac_ade"].update(float(ade_k.min(1).mean()), n_ag)
+                            ade_k = np.linalg.norm(
+                                now_preds - now_labels[:, None], axis=-1).mean(-1) * SCALE_FACTOR
+                            rank_of_best = ade_k.argmin(1)
+                            n_ag = ade_k.shape[0]
+                            recorder["hit1"].update(
+                                float((rank_of_best == 0).mean()) * 100.0, n_ag)
+                            recorder["meanrank"].update(
+                                float(rank_of_best.mean()), n_ag)
+                            recorder["rank_top1_ade"].update(float(ade_k[:, 0].mean()), n_ag)
+                            recorder["rank_rand_ade"].update(float(ade_k.mean()), n_ag)
+                            recorder["rank_orac_ade"].update(float(ade_k.min(1).mean()), n_ag)
 
-                            for length_idx, length in enumerate(length_lis):
+                            for length in length_lis:
                                 res, cnt = cal_ade_fde(
                                     best_pred[:, :length, :],
                                     now_labels[:, :length, :],
@@ -788,8 +813,8 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                                     recorder[f"{agent_type_lis[agent_type_index]}_{length}_min_ade"].update(res[0], cnt[0])
                                     recorder[f"{agent_type_lis[agent_type_index]}_{length}_min_fde"].update(res[1], cnt[1])
 
-                        # GOAL HEAD inputs: every target of the batch, the heads in head order (the
-                        # model's inference stash), s_n with the model's current class floors
+                        # GOAL HEAD inputs: every target of the batch, the heads in head order and
+                        # the motion scale s_n the model used (its inference stash)
                         goal_logits = model_ref.last_goal_logits
                         if model_ref.use_goal_predictor:
                             goal_rows.append({
@@ -798,9 +823,7 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                                 "conf": goal_logits.cpu().numpy() if goal_logits is not None else None,
                                 "gt": label_pos_lis[:, -1].cpu().numpy(),
                                 "valid": (label_mask_lis[:, -1] != 0).cpu().numpy(),
-                                "s": model_module.motion_scale(model_ref.last_target_obs,
-                                                               model_ref.goal_class_floors()[agent_types],
-                                                               args.pred_len).cpu().numpy(),
+                                "s": model_ref.last_goal_s.cpu().numpy(),
                                 "cls": agent_types.cpu().numpy(),
                             })
 
@@ -818,10 +841,6 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                                      or model_ref_log.goal_curriculum_alpha >= 1.0)
                             print_text += (f"Ranker: {recorder['ranker_loss'].avg:.3f}"
                                            f"{'' if gated else ' [not applied yet]'}, ")
-                        map_parts = [part for part in ("goal", "diffusion", "refiner") if f"map_{part}" in recorder]
-                        if map_parts:
-                            print_text += ("MapPenalty(" + "/".join(map_parts) + "): "
-                                           + "/".join(f"{recorder[f'map_{part}'].avg:.4f}" for part in map_parts) + ", ")
                         print_text += f"Curriculum: {model_ref_log.goal_curriculum_alpha:.3f}, "
                         print_text += f"Time: {time.time()-start_time:.2f}s, "
                         print_text += f"LR: {scheduler.get_last_lr()[0]:.2e}"
@@ -829,9 +848,8 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                         print("   " + goal_log_text(recorder, model_ref_log, agent_type_lis), flush=True)
 
                     # Validation: every val_every_train_step batches if > 0,
-                    # otherwise once at the end of the epoch. (Python quirk:
-                    # x % -1 == 0 for any x, so the old unguarded modulo made
-                    # this fire on every print step with the default -1.)
+                    # otherwise once at the end of the epoch. (The > 0 guard
+                    # matters: x % -1 == 0 for any x.)
                     if is_train and ((val_every_train_step > 0 and (batch_index + 1) % val_every_train_step == 0) or (val_every_train_step <= 0 and batch_index == len(dataloader) - 1)) and not is_dev:
 
                         if writer is not None:
@@ -842,9 +860,6 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                             writer.add_scalar('Train_Epoch/goal_recon_loss', recorder["goal_recon_loss"].avg, epoch)
                             if recorder["ranker_loss"].count > 0:
                                 writer.add_scalar('Train_Epoch/ranker_loss', recorder["ranker_loss"].avg, epoch)
-                            for part in ("goal", "diffusion", "refiner"):
-                                if f"map_{part}" in recorder:
-                                    writer.add_scalar(f'Train_Epoch/map_{part}_penalty', recorder[f"map_{part}"].avg, epoch)
                             for key in GOAL_LOG_KEYS:
                                 if recorder["goal_" + key].count > 0:
                                     writer.add_scalar(f'Train_Epoch/goal_{key}', recorder["goal_" + key].avg, epoch)
@@ -867,7 +882,7 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                         )
                         model.train()
 
-                        # Checkpoints, the same three in every version (see save_checkpoint)
+                        # The three checkpoints (see save_checkpoint)
                         epoch_complete = batch_index == len(dataloader) - 1
                         for metric_name, fname in (("min_ade", "best_min_ade.pt"), ("min_fde", "best_min_fde.pt")):
                             if val_metrics[metric_name] < best_val_loss[metric_name]:
@@ -894,30 +909,23 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                 for length in length_lis:
                     sub_print_dic[f"{agent_type}_{metric_type}"] += recorder[f"{agent_type}_{length}_{metric_type}"].avg
 
-        detail_text = ""
         for agent_type in agent_type_lis:
             for length in length_lis:
                 for metric_type in metric_type_lis:
                     print_dic[metric_type] += recorder[f"{agent_type}_{length}_{metric_type}"].avg
-                    detail_text += f", {agent_type}_{length}_{metric_type}: {recorder[f'{agent_type}_{length}_{metric_type}'].avg:.4f}"
 
         print_dic = {k: v / 18.0 for k, v in print_dic.items()}
         sub_print_dic = {k: v / 3.0 for k, v in sub_print_dic.items()}
 
         model_ref = model.module if hasattr(model, 'module') else model
-        refiner_status = "WITH REFINER" if getattr(model_ref, 'use_refiner', False) else "DIFFUSION ONLY"
+        on = lambda flag: "on" if flag else "off"
+        components = (f"goals {model_ref.goal_predictor_type if model_ref.use_goal_predictor else 'off'}, "
+                      f"prior {on(model_ref.use_prior)}, diffusion {on(model_ref.use_diffusion)}, "
+                      f"refiner {on(model_ref.use_refiner)}, ranker {on(model_ref.use_ranker)}")
 
         print(f"\n{'='*80}")
-        print(f"VALIDATION RESULTS - Epoch {epoch} [{refiner_status}]")
+        print(f"VALIDATION RESULTS - Epoch {epoch} [{components}]")
         print(f"{'='*80}")
-        print(f"Loss: {recorder['loss'].avg:.6f}")
-        print(f"  Diffusion Loss: {recorder['diffusion_loss'].avg:.6f}")
-        print(f"  Refiner Loss:   {recorder['refiner_loss'].avg:.6f}")
-        print(f"  Goal Loss: {recorder['goal_loss'].avg:.6f}")
-        # goal_recon_loss is the per-coordinate mean of squared errors, so the
-        # Euclidean pixel RMSE is sqrt(2 * loss) * SCALE_FACTOR
-        print(f"  Best-Head Goal Error (RMSE={(2*recorder['goal_recon_loss'].avg)**0.5*50:.2f}px): {recorder['goal_recon_loss'].avg:.6f}")
-        print(f"{'-'*80}")
         # Ranker quality. K chains -> chance hit@1 = 100/K, chance meanRank = (K-1)/2. "gap
         # closed" is the share of the random-chain-to-best-chain ADE gap the first chain covers
         # (full horizon, every val trajectory once), so it stays comparable while the generator
@@ -964,7 +972,6 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
         print(f"{'='*80}\n")
 
         if writer is not None:
-            writer.add_scalar('Val/loss', recorder["loss"].avg, epoch)
             if recorder["hit1"].count > 0:
                 writer.add_scalar('Val/ranker_hit1', recorder["hit1"].avg, epoch)
                 writer.add_scalar('Val/ranker_meanrank', recorder["meanrank"].avg, epoch)
@@ -979,9 +986,8 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                             "all_p95", "min_pair", "close", "off"):
                     writer.add_scalar(f'Val/goal_{key}', goal_diag["ALL"][key], epoch)
 
-        # Return every metric: the saver applies three different selection
-        # rules to them, so a single scalar is not enough.
-        # Checkpoint selection numbers, the same in every version (see VAL_SEED)
+        # Return every metric: the saver selects on two of them, so a single scalar is not
+        # enough. The checkpoint selection numbers (see VAL_SEED):
         selection = full_horizon_sample_weighted(recorder, agent_type_lis, args.pred_len, metric_type_lis)
         print(f"Selection metrics, every val trajectory counted once at {args.pred_len * 0.4:.1f}s "
               f"(best_min_ade.pt / best_min_fde.pt are chosen on these):")

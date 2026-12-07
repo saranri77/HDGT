@@ -19,11 +19,10 @@ Track data
 - Sampled at 2.5 FPS (every 12th frame of 30 FPS = 0.4 s), 8 observed steps
   and 12 predicted ones.
 - Each metaId is one 20-timestep trajectory. One sample per distinct trajectory
-  start frame, whose targets are the trajectories starting there (the same
-  windows as original_hdgt_on_sdd), so every trajectory is predicted once.
-- Neighbours as in HDGT (and original_hdgt_on_sdd): every other agent seen
-  during the observation, its observed steps without a sample filled (see
-  fill_observation).
+  start frame, whose targets are the trajectories starting there, so every
+  trajectory is predicted once.
+- Neighbours as in HDGT: every other agent seen during the observation, its
+  observed steps without a sample filled (see fill_observation).
 
 Map elements (hand-annotated with draw_shapes.py):
 - sdd/shapes/<scene>_video<N>.pickle, one per video, same name as the track
@@ -32,16 +31,16 @@ Map elements (hand-annotated with draw_shapes.py):
 - Classes: grass (pedestrians may walk on it, nobody else may) and obstacle
   (nobody may be inside it).
 - With --use_map_nodes True every sample's graph gets its video's shapes as
-  "map" nodes, with map->agent and map->map edges (as in hdgt_map_gnn). Map
-  nodes are context only: nothing is predicted for them.
+  "map" nodes, with map->agent and map->map edges. Map nodes are context only:
+  nothing is predicted for them.
 - A car, bus or cart whose every position in the video is inside the drawn
   obstacles is parked: that obstacle is how it is seen, and it is NOT an agent,
   so nothing is predicted for it either (see PARKED_TYPES).
 - The collate fn always hands the model each target agent's shapes in that
-  agent's own frame (geometry, class, forbidden for its type, and forbidden
-  minus the shapes its own GT path enters) and the image border, for the map
-  penalties, the goal distribution's map crop and reachability prior, the
-  ranker's map features and test_sdd.py's MAP COMPLIANCE block (hdgt_full).
+  agent's own frame (geometry, class, forbidden for its type) and the image
+  border, for the goal distribution's map crop and reachability prior, the
+  decoder's and the refiner's map inputs, the ranker's map features and
+  test_sdd.py's MAP COMPLIANCE block.
 
 Reference images (sdd/images/<scene>/reference_video<N>.jpg):
 - Read only for the ranker's image clue (model.py --ranker_image): each
@@ -78,8 +77,8 @@ SCALE_FACTOR = 50.0
 # frames and agents. A per-window split would put near-copies in both sets.
 #
 # One video per scene, held out of ../sdd/train/. Chosen from agent-type counts
-# alone (never from model results), targeting ~10% of each type. The same 8
-# videos in every version: 1549 val samples (1947 target agents).
+# alone (never from model results), targeting ~10% of each type: 1549 val
+# samples (1947 target agents).
 # =============================================================================
 VAL_VIDEOS = (
     "bookstore_video4",
@@ -163,11 +162,9 @@ BUS_TYPE, CAR_TYPE = 4, 3
 # shifts 1-4 px between frames), but a vehicle outside the obstacles at even one
 # position is an agent, so a moving one whose annotation strays into an
 # obstacle (a camera jump, a misplaced box) is still predicted. Other agent
-# types are never treated this way. The same rule in every version (keep them
-# in sync with parked_track_ids in the others).
+# types are never treated this way.
 PARKED_TYPES = (3, 4, 5)        # Car, Bus, Cart
 
-MAP_CLASS_NAMES = {0: "Grass", 1: "Obstacle"}
 MAP_LABEL_TO_CLASS = {"grass": 0, "obstacle": 1}
 MAP_GRASS, MAP_OBSTACLE = 0, 1
 NUM_MAP_TYPES = 2
@@ -181,17 +178,13 @@ G_CX, G_CY, G_HW, G_HH, G_TH, G_CIRC = range(6)
 # for carts; the speed term tracks that per agent, and the base covers turning
 # and speeding up. Shapes the agent stands inside have distance < 0 and are
 # always linked. SCALED units (x50 = pixels).
-#
-# Every base but the pedestrian's was raised by 50 px together with a widening of
-# map_size_lis. map_size_lis has since been reverted to hdgt_goal's ranges; these
-# map -> agent ranges were left as they are.
 MAP_EDGE_BASE_RANGE = {
-    1: 2.0,   # Pedestrian: 100 px (unchanged)
-    2: 4.0,   # Biker:      200 px (was 150)
-    3: 4.0,   # Car:        200 px (was 150)
-    4: 5.0,   # Bus:        250 px (was 200)
-    5: 4.0,   # Cart:       200 px (was 150)
-    6: 4.0,   # Skater:     200 px (was 150)
+    1: 2.0,   # Pedestrian: 100 px
+    2: 4.0,   # Biker:      200 px
+    3: 4.0,   # Car:        200 px
+    4: 5.0,   # Bus:        250 px
+    5: 4.0,   # Cart:       200 px
+    6: 4.0,   # Skater:     200 px
 }
 MAX_MAP_EDGE_PER_AGENT = 32
 # Map -> map edges join shapes whose gap is at most 25 px, so the pieces of one
@@ -202,11 +195,11 @@ MAX_M2M_EDGE_PER_NODE = 16
 # Boundary sampling step for the map->map gap, SCALED (2 px).
 _BOUNDARY_STEP = 0.04
 
-# Feature widths, mirrored in model_goal_multigoal.py.
+# Feature widths, mirrored in model.py.
 MAP_NODE_FEA_DIM = 3    # [w, h, is_circle], own frame, SCALED
 M2A_EDGE_FEA_DIM = 7    # see build_map_agent_edges
 M2M_EDGE_FEA_DIM = 5    # see build_map_map_edges
-MAP_LOSS_GEOM_DIM = 7   # [cx, cy, half_w, half_h, cos, sin, is_circle], agent frame
+MAP_GEOM_DIM = 7        # [cx, cy, half_w, half_h, cos, sin, is_circle], agent frame
 
 
 def _wrap_half_pi(theta):
@@ -322,6 +315,17 @@ def _m2m_features(geom, src, dst, gap):
     return fea.astype(np.float32)
 
 
+def map_self_loop_features(geom):
+    """Features of every shape's self-loop, in the m2m layout [rel_cx, rel_cy, gap,
+    cos 2d, sin 2d] of a shape seen from its own frame: (0, 0, 0, 1, 0) for a
+    rectangle, (0, 0, 0, 0, 0) for a circle -- as an agent's self-loop is
+    (0, 0, sin 0, cos 0). Row i is shape i's."""
+    is_circle = geom[:, G_CIRC] > 0.5
+    ocos, osin = _orientation_feature(np.zeros(geom.shape[0]), is_circle)
+    zeros = np.zeros(geom.shape[0])
+    return np.stack([zeros, zeros, zeros, ocos, osin], axis=-1).astype(np.float32)
+
+
 def _m2m_edges_from_gap(geom, gap, keep=None):
     """Edges under M2M_GAP_THRESHOLD, nearest first, capped per destination.
     keep(src, dst) -> bool filters candidate pairs."""
@@ -399,7 +403,7 @@ def parked_track_ids(df, type_map, scene_map, scale_factor=SCALE_FACTOR):
 
 def fill_observation(frames, positions, obs_frames):
     """Positions at the observed frames from an agent's own samples, the way HDGT fills an
-    incomplete history -- the same neighbours in every version (keep them in sync)
+    incomplete history
 
     HDGT keeps every agent seen at least once in the observation and fills the steps it has
     no state for (preprocess/preprocess_waymo.py, lines 157-190): it interpolates between
@@ -504,15 +508,6 @@ def build_map_agent_edges(agent_pos, agent_psi, agent_range, geom):
                     rn[:, 0] * c - rn[:, 1] * s, rn[:, 1] * c + rn[:, 0] * s,
                     sd[dst, src], ocos, osin], axis=-1)
     return src, dst, fea.astype(np.float32)
-
-
-def densify_path_np(pos, start):
-    """(A, T, 2) positions + (A, 2) start -> (A, 2T, 2): each segment's midpoint
-    followed by its end point, so a path cannot step over a thin wall between
-    two samples. Same point set as model_goal_multigoal.densify_path."""
-    prev = np.concatenate([start[:, np.newaxis, :], pos[:, :-1, :]], axis=1)
-    mid = 0.5 * (prev + pos)
-    return np.stack([mid, pos], axis=2).reshape(pos.shape[0], 2 * pos.shape[1], 2)
 
 
 def forbidden_shapes(map_cls, agent_types):
@@ -697,7 +692,7 @@ class SDDDataset(Dataset):
             row_frames = df['frame'].values[order]
             row_track_ids = df['trackId'].values[order]
 
-            # Windows as in original_hdgt_on_sdd: each metaId is one 20-timestep
+            # Windows: each metaId is one 20-timestep
             # trajectory, sampled every 12 frames from its own first frame. One
             # sample per distinct trajectory start frame; its window is
             # start + 12*k, and the trajectories that start there are its targets,
@@ -1032,10 +1027,8 @@ def obtain_dataset(gpu, gpu_count, seed_num, args, test_only=False):
 
     # Model selection runs on VAL (videos held out of the train folder), so the
     # test folder stays an untouched final holdout. --use_val_split False
-    # restores the old select-on-test behavior, which leaks.
-    use_val_split = getattr(args, "use_val_split", True)
-    if isinstance(use_val_split, str):
-        use_val_split = (use_val_split == "True")
+    # selects on the test split instead, which leaks.
+    use_val_split = getattr(args, "use_val_split", True) in (True, "True", "true", "1")
     eval_split = "val" if use_val_split else "test"
 
     train_files = resolve_split_files(dataset_path, "train") if use_val_split \
@@ -1066,8 +1059,8 @@ def obtain_dataset(gpu, gpu_count, seed_num, args, test_only=False):
         train_dataset = SDDDataset(train_files, obs_len=args.obs_len, pred_len=args.pred_len,
                                    rank_image=rank_image_settings(args))
         
-        # Balanced batches as in the original HDGT, the same batches in every version (see
-        # BalancedBatchSampler). With several GPUs each one takes its own slice of the batches;
+        # Balanced batches as in the original HDGT (see BalancedBatchSampler). With several
+        # GPUs each one takes its own slice of the batches;
         # all processes share seed_num, so they shuffle alike.
         train_sizes = np.array([sample['agent_feature'].shape[0] for sample in train_dataset.samples])
         train_sampler = BalancedBatchSampler(train_sizes, seed_num=seed_num, gpu=gpu, gpu_cnt=max(gpu_count, 1),
@@ -1128,8 +1121,9 @@ def generate_heterogeneous_graph(agent_fea, agent_map_size_lis, agent_type=None,
     """Build the heterogeneous graph with proximity-based edges.
 
     Always: agent self-loops and agent -> agent ("other") edges.
-    With scene_map: map -> agent ("m2a") and map -> map ("m2m") edges too, plus
-    their features, returned under "m2a_fea" / "m2m_fea".
+    With scene_map: map -> agent ("m2a"), map -> map ("m2m") and map self-loop
+    ("m_self") edges too, plus their features, returned under "m2a_fea" /
+    "m2m_fea" / "m_self_fea".
     """
     max_in_edge_per_type = 32
     uv_dic = {}
@@ -1183,8 +1177,13 @@ def generate_heterogeneous_graph(agent_fea, agent_map_size_lis, agent_type=None,
         # Map -> map: static per video, precomputed at load time.
         uv_dic[("map", "m2m", "map")] = [scene_map["m2m_src"].tolist(),
                                          scene_map["m2m_dst"].tolist()]
+        # Map self-loops: every shape has one, as every agent does. Edge i is
+        # shape i's (the model relies on it, as it does for the agents').
+        n_map = scene_map["geom"].shape[0]
+        uv_dic[("map", "m_self", "map")] = [list(range(n_map)), list(range(n_map))]
         out["m2a_fea"] = m2a_fea
         out["m2m_fea"] = scene_map["m2m_fea"]
+        out["m_self_fea"] = map_self_loop_features(scene_map["geom"])
 
     for key in uv_dic:
         uv_dic[key] = (torch.LongTensor(uv_dic[key][0]), torch.LongTensor(uv_dic[key][1]))
@@ -1193,38 +1192,23 @@ def generate_heterogeneous_graph(agent_fea, agent_map_size_lis, agent_type=None,
     return out
 
 
-def build_map_loss_geometry(scene_map, target_types, ref_coor, ref_psi, gt_pos,
-                            margin=0.0):
-    """Per target agent: every shape of its video in the AGENT'S frame, plus
-    which of them its goals and trajectories are penalised for entering.
+def target_map_geometry(scene_map, target_types, ref_coor, ref_psi):
+    """Per target agent: every shape of its video in the AGENT'S frame, and which
+    of them are off limits for its type.
 
     Args:
         target_types (A,), ref_coor (A, 2), ref_psi (A,): each target's type and
             the frame its labels and predictions live in (last observed
             position and heading, world SCALED).
-        gt_pos (A, T, 2): GT future, world SCALED.
-        margin: penalty margin, SCALED; must match the model's map_margin.
     Returns:
-        geom   (A, S, MAP_LOSS_GEOM_DIM)  [cx, cy, half_w, half_h, cos, sin, is_circle]
+        geom   (A, S, MAP_GEOM_DIM)  [cx, cy, half_w, half_h, cos, sin, is_circle]
         forbid (A, S) bool  the shape is off limits for this agent's type
-        loss   (A, S) bool  forbid, minus shapes this agent's own GT path enters
-
-    Why "loss" drops shapes the GT enters: parked cars sit inside the parking
-    areas drawn as obstacles (in nexus_video11, 99.8% of stationary car points
-    are inside an obstacle), and some paths clip an outline by a pixel or two.
-    Penalising a prediction for going where the GT itself goes would fight the
-    regression losses, so those shapes are exempt for that one agent. The test
-    is run on exactly the point set the model penalises (densified path, same
-    margin), which guarantees the GT itself has zero map penalty.
     """
     geom_w, cls = scene_map["geom"], scene_map["cls"]
     A, S = len(target_types), geom_w.shape[0]
     if S == 0:
-        return (np.zeros((A, 0, MAP_LOSS_GEOM_DIM), np.float32),
-                np.zeros((A, 0), bool), np.zeros((A, 0), bool))
+        return np.zeros((A, 0, MAP_GEOM_DIM), np.float32), np.zeros((A, 0), bool)
     forbid = forbidden_shapes(cls, target_types)
-    path = densify_path_np(gt_pos, ref_coor)                     # (A, 2T, 2)
-    gt_touches = (shape_sdf_np(path, geom_w) < margin).any(axis=1)   # (A, S)
 
     psi = np.asarray(ref_psi, dtype=np.float64).reshape(-1)
     d = geom_w[np.newaxis, :, :2] - ref_coor[:, np.newaxis, :]   # (A, S, 2)
@@ -1238,12 +1222,12 @@ def build_map_loss_geometry(scene_map, target_types, ref_coor, ref_psi, gt_pos,
         np.cos(th), np.sin(th),
         np.broadcast_to(geom_w[:, G_CIRC], (A, S)),
     ], axis=-1)
-    return geom.astype(np.float32), forbid, forbid & ~gt_touches
+    return geom.astype(np.float32), forbid
 
 
 def image_rect_geometry(scene_map, ref_coor, ref_psi):
-    """(A, MAP_LOSS_GEOM_DIM) the image border as a rectangle in each target's own frame,
-    [cx, cy, half_w, half_h, cos, sin, is_circle], like build_map_loss_geometry's rows"""
+    """(A, MAP_GEOM_DIM) the image border as a rectangle in each target's own frame,
+    [cx, cy, half_w, half_h, cos, sin, is_circle], like target_map_geometry's rows"""
     g = scene_map["img_geom"]
     psi = np.asarray(ref_psi, dtype=np.float64).reshape(-1)
     d = g[np.newaxis, :2] - ref_coor                                   # (A, 2)
@@ -1311,10 +1295,6 @@ def return_rel_e_feature(src_ref_coor, dst_ref_coor, src_ref_psi, dst_ref_psi):
 # How far an agent sees OTHER AGENTS, by its own type. SCALED (x50 = pixels),
 # and the velocity term in the collate fn adds 2 x the current per-frame speed
 # on top, so a moving agent always sees further than a standing one.
-#
-# Identical to hdgt_goal (and every other version), so the agent-agent
-# interaction range is not a difference between versions. A +50 px widening of
-# every type but the pedestrian (275/300/300/250/275 px) was reverted to match.
 # =============================================================================
 map_size_lis = {
     1: 3.0,   # Pedestrian: 150 px
@@ -1334,11 +1314,12 @@ def SDD_collate_fn(batch, args, is_train):
         return None
 
     agent_drop = args.agent_drop if hasattr(args, 'agent_drop') else 0.0
-    # Map nodes/edges in the graph. The map loss geometry below is built either
-    # way (it is cheap), so the map penalties and metrics work without them too.
-    use_map = getattr(args, 'use_map_nodes', False) in (True, 'True', 'true', '1')
-    map_margin = 0.0   # a point outside every shape is never penalised
-    bus_as_car = getattr(args, 'bus_as_car', False) in (True, "True", "true", "1")
+    # Map nodes/edges in the graph. The per-target map geometry below is built
+    # either way (it is cheap): the goal distribution, the decoder, the refiner,
+    # the ranker and the metrics read it without them too. The defaults are
+    # train.py's.
+    use_map = getattr(args, 'use_map_nodes', True) in (True, 'True', 'true', '1')
+    bus_as_car = getattr(args, 'bus_as_car', True) in (True, "True", "true", "1")
 
     scene_map_lis = [item["scene_map"] for item in batch]
     agent_feature_lis = [item["agent_feature"] for item in batch]
@@ -1383,7 +1364,6 @@ def SDD_collate_fn(batch, args, is_train):
     out_label_mask_lis = []
     out_map_geom_lis = []
     out_map_forbid_lis = []
-    out_map_loss_lis = []
     out_map_cls_lis = []
     out_map_img_lis = []
     out_true_type_lis = []
@@ -1434,6 +1414,8 @@ def SDD_collate_fn(batch, args, is_train):
             m2m_u, _ = g.edges(etype="m2m")
             g.edges["m2m"].data["m2m_e_fea"] = torch.as_tensor(graph_dic["m2m_fea"]).reshape(-1, M2M_EDGE_FEA_DIM)
             g.edges["m2m"].data["m2m_e_type"] = torch.as_tensor(map_cls[m2m_u.numpy()]).long().reshape(-1)
+            # Self-loop i is shape i's, so its class is the shape's (m_n_type_lis)
+            g.edges["m_self"].data["m_self_e_fea"] = torch.as_tensor(graph_dic["m_self_fea"]).reshape(-1, M2M_EDGE_FEA_DIM)
 
         # Self-loop edges
         type0_u, type0_v = g.edges(etype="self")
@@ -1535,15 +1517,11 @@ def SDD_collate_fn(batch, args, is_train):
         out_label_mask_lis.append(label_mask_lis[i][selected_pred_indices])
         out_true_type_lis.append(now_agent_type[selected_pred_indices] - 1)
 
-        # Map penalty geometry for the targets, in each target's own frame.
-        # label_pos_lis[i] is still the untouched WORLD GT (only copies were
-        # made relative above), which the exemption test needs.
-        map_geom, map_forbid, map_loss = build_map_loss_geometry(
-            now_scene_map, now_agent_type[selected_pred_indices], ref_coor,
-            ref_psi[:, 0], label_pos_lis[i][selected_pred_indices], margin=map_margin)
+        # The targets' shapes, in each target's own frame
+        map_geom, map_forbid = target_map_geometry(
+            now_scene_map, now_agent_type[selected_pred_indices], ref_coor, ref_psi[:, 0])
         out_map_geom_lis.append(map_geom)
         out_map_forbid_lis.append(map_forbid)
-        out_map_loss_lis.append(map_loss)
         # Each shape's class (0 grass, 1 obstacle) for every target, and the image border
         out_map_cls_lis.append(np.broadcast_to(now_scene_map["cls"], map_forbid.shape).astype(np.int64))
         out_map_img_lis.append(image_rect_geometry(now_scene_map, ref_coor, ref_psi[:, 0]))
@@ -1552,24 +1530,21 @@ def SDD_collate_fn(batch, args, is_train):
     output_dic = {}
     output_dic["cuda_tensor_lis"] = [
         "graph_lis", "label_lis", "label_pos_lis", "goal_pos_lis", "label_mask_lis",
-        "map_geom_lis", "map_forbid_mask_lis", "map_loss_mask_lis", "map_cls_lis", "map_img_lis",
+        "map_geom_lis", "map_forbid_mask_lis", "map_cls_lis", "map_img_lis",
     ]
 
-    # Map penalty geometry, one row per target agent, padded to the largest
-    # shape count in the batch. Padding has both masks False.
+    # The targets' shapes, one row per target agent, padded to the largest
+    # shape count in the batch. Padding is never forbidden.
     s_max = max(m.shape[1] for m in out_map_geom_lis)
-    geom_pad, forbid_pad, loss_pad = [], [], []
-    for geom_i, forbid_i, loss_i in zip(out_map_geom_lis, out_map_forbid_lis, out_map_loss_lis):
+    geom_pad, forbid_pad = [], []
+    for geom_i, forbid_i in zip(out_map_geom_lis, out_map_forbid_lis):
         pad = s_max - geom_i.shape[1]
         geom_pad.append(np.pad(geom_i, ((0, 0), (0, pad), (0, 0))))
         forbid_pad.append(np.pad(forbid_i, ((0, 0), (0, pad)), constant_values=False))
-        loss_pad.append(np.pad(loss_i, ((0, 0), (0, pad)), constant_values=False))
     # (N, S, 7) [cx, cy, half_w, half_h, cos, sin, is_circle], each agent's frame
     output_dic["map_geom_lis"] = torch.as_tensor(np.concatenate(geom_pad, axis=0).astype(np.float32))
-    # (N, S) shape is off limits for the agent's type (for metrics)
+    # (N, S) shape is off limits for the agent's type
     output_dic["map_forbid_mask_lis"] = torch.as_tensor(np.concatenate(forbid_pad, axis=0))
-    # (N, S) off limits AND not entered by the agent's own GT (for the loss)
-    output_dic["map_loss_mask_lis"] = torch.as_tensor(np.concatenate(loss_pad, axis=0))
     # (N, S) each shape's class, 0 grass / 1 obstacle; -1 on padding
     output_dic["map_cls_lis"] = torch.as_tensor(np.concatenate(
         [np.pad(c, ((0, 0), (0, s_max - c.shape[1])), constant_values=-1) for c in out_map_cls_lis], axis=0))

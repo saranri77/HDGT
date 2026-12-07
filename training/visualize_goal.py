@@ -8,6 +8,9 @@ ego-centric scaled frame back to absolute pixel coordinates, and draws
 observation / ground-truth / K predicted trajectories over
 ../sdd/images/<scene>/reference_video<N>.jpg.
 
+The model is rebuilt as trained, from the checkpoint's settings (test_sdd.build_model);
+--ddim_steps changes its number of DDIM steps.
+
 Usage:
     python visualize_goal.py --checkpoint best_min_fde.pt
 
@@ -42,9 +45,9 @@ from sdd_dataset import (SDDDataset, SDD_collate_fn, SCALE_FACTOR,
 COL_OBS = "#00B8D9"    # observation: solid cyan
 COL_GT = "#36B37E"     # ground truth: dashed green
 COL_PRED = "#FFC400"   # other predictions: thin translucent amber
-COL_TOP1 = "#FF5630"   # most-confident prediction: bold red-orange, solid
+COL_TOP1 = "#FF5630"   # the first prediction (the ranker's pick): bold red-orange, solid
 COL_ORACLE = "#6554C0" # lowest-ADE prediction (minADE chain): purple, dash-dot
-COL_BESTGOAL = "#FF8B00"  # WTA winner goal (predicted goal closest to GT goal)
+COL_BESTGOAL = "#FF8B00"  # the predicted goal closest to the GT goal
 
 
 def rotate_inv(xy, psi):
@@ -55,7 +58,7 @@ def rotate_inv(xy, psi):
 
 
 def main():
-    parser = argparse.ArgumentParser("HDGT goal model — trajectory visualization")
+    parser = argparse.ArgumentParser("hdgt_full — trajectory visualization")
     parser.add_argument("--checkpoint", type=str, default="best_min_fde.pt")
     parser.add_argument("--data_folder", type=str, default="../sdd/")
     parser.add_argument("--out_dir", type=str, default="visualizations")
@@ -66,37 +69,21 @@ def main():
     parser.add_argument("--max_agents_per_plot", type=int, default=8)
     parser.add_argument("--focus_agent", action="store_true",
                         help="one figure per agent (single agent per plot, zoomed) — "
-                             "the readable way to inspect the 20 goal markers")
+                             "the readable way to inspect the K goal markers")
     parser.add_argument("--zoom_margin", type=float, default=120.0,
                         help="pixels of padding around the agent in --focus_agent mode")
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--num_worker", type=int, default=4)
-    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--gpu", type=int, default=0, help="-1 for CPU")
     parser.add_argument("--seed", type=int, default=42)
-
-    # Architecture — must match training (same defaults as test_sdd.py)
-    parser.add_argument("--obs_len", type=int, default=8)
-    parser.add_argument("--pred_len", type=int, default=12)
-    parser.add_argument("--hidden_dim", type=int, default=256)
-    parser.add_argument("--head_dim", type=int, default=32)
-    parser.add_argument("--num_of_gnn_layer", type=int, default=6)
-    parser.add_argument("--diffusion_steps", type=int, default=100)
-    parser.add_argument("--diffusion_layers", type=int, default=6)
-    parser.add_argument("--ddim_steps", type=int, default=20)
-    parser.add_argument("--num_prediction", type=int, default=20)
-    parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--agent_drop", type=float, default=0.0)
-    parser.add_argument("--use_refiner", type=str, default="True")
-    parser.add_argument("--goal_loss_weight", type=float, default=0.5)
-    parser.add_argument("--goal_curriculum_epochs", type=int, default=10)
-    # Everything about the model (components, ranker, bus setting) is read from the checkpoint
+    # Everything about the model is read from the checkpoint; its DDIM steps unless given
+    parser.add_argument("--ddim_steps", type=int, default=None)
     args = parser.parse_args()
-    args.use_refiner = (args.use_refiner == "True")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
+    device = torch.device(f"cuda:{args.gpu}" if args.gpu >= 0 and torch.cuda.is_available() else "cpu")
     os.makedirs(args.out_dir, exist_ok=True)
 
     # ------------------------------------------------------------------
@@ -104,16 +91,23 @@ def main():
     # ------------------------------------------------------------------
     checkpoint = torch.load(args.checkpoint, map_location="cpu")
     model_module = importlib.import_module("model")
-    # Rebuilt as trained (components, goal and ranker settings, class statistics), as in
-    # test_sdd.py; the loader follows the checkpoint: map nodes, image patches, bus setting
-    from test_sdd import build_model
-    model, comp = build_model(model_module, checkpoint, args, device)
+    # Rebuilt as trained (sizes, components, goal and ranker settings, class statistics), as in
+    # test_sdd.py; the loader follows the checkpoint: horizon, map nodes, image patches, bus setting
+    from test_sdd import build_model, components_of, trained_settings
+    settings = trained_settings(checkpoint)
+    comp = components_of(settings)
+    overrides = {} if args.ddim_steps is None else {"ddim_steps": args.ddim_steps}
+    model = build_model(model_module, checkpoint, settings, device, overrides)
+    args.obs_len, args.pred_len, num_prediction = comp["obs_len"], comp["pred_len"], comp["num_prediction"]
     args.use_map_nodes = comp["use_map_nodes"]
     args.ranker_image = comp["use_ranker"] and comp["ranker_image"]
     args.ranker_image_size, args.ranker_image_px = comp["ranker_image_size"], comp["ranker_image_px"]
     args.bus_as_car = comp["bus_as_car"]
-    print(f"Loaded {args.checkpoint} (epoch {checkpoint.get('epoch', '?')}, "
-          f"val minFDE {checkpoint.get('val_loss', float('nan')):.4f} px)")
+    has_goals = comp["goal_predictor"] is not None
+    metric = checkpoint.get("select_metric", "?")
+    chosen = ("the last one written" if metric == "last"
+              else f"selected on val {metric} = {checkpoint.get('val_loss', float('nan')):.4f} px")
+    print(f"Loaded {args.checkpoint} (epoch {checkpoint.get('epoch', '?')}, {chosen})")
 
     # ------------------------------------------------------------------
     # Eval data (shuffle=False so batch order == dataset.samples order)
@@ -143,7 +137,7 @@ def main():
             for key in data["cuda_tensor_lis"]:
                 data[key] = data[key].to(device, non_blocking=True)
 
-            trajectories, _, _ = model(data)  # (N, K, 12, 2) confidence-sorted
+            trajectories, _, _ = model(data)  # (N, K, 12, 2) in the ranker's order
             if not getattr(model, "output_is_positions", False):
                 trajectories = torch.cumsum(trajectories, dim=2)
             preds_rel = trajectories.cpu().numpy()
@@ -203,27 +197,29 @@ def main():
 
     # ------------------------------------------------------------------
     # Goal-predictor accuracy over the whole evaluated split (pixels).
-    # "top-conf" = the goal the model itself ranks first (no GT used).
-    # "best of K" = the goal closest to the GT goal — what the WTA loss
-    #               optimizes; measures the goal predictor independent of
-    #               how well the confidence head ranks the modes.
+    # "first" = the goal of the first chain (the ranker's pick; without a
+    #           ranker, the most likely goal). No GT used.
+    # "best of K" = the goal closest to the GT goal; measures the goal
+    #               predictor independent of how the chains are ranked.
+    # Without a goal predictor there are no goals, and nothing to measure.
     # ------------------------------------------------------------------
-    e_top, e_best, e_mean = [], [], []
-    for rec in records:
-        errs = np.linalg.norm(rec["goals"] - rec["gt"][:, -1][:, None, :], axis=-1)
-        e_top.append(errs[:, 0])
-        e_best.append(errs.min(axis=1))
-        e_mean.append(errs.mean(axis=1))
-    e_top = np.concatenate(e_top)
-    e_best = np.concatenate(e_best)
-    e_mean = np.concatenate(e_mean)
-    print(f"\n{'='*68}\nGOAL PREDICTOR ACCURACY  ({len(e_top)} agents, pixels)\n{'-'*68}")
-    print(f"  Top-confidence goal error : mean {e_top.mean():7.2f}   median {np.median(e_top):7.2f}")
-    print(f"  Best-of-K goal error (WTA): mean {e_best.mean():7.2f}   median {np.median(e_best):7.2f}")
-    print(f"  Mean over all K goals     : mean {e_mean.mean():7.2f}   median {np.median(e_mean):7.2f}")
-    print(f"  Ranking gap (top - best)  : mean {(e_top - e_best).mean():7.2f}"
-          f"   [how much a perfect ranker would recover]")
-    print(f"{'='*68}\n")
+    if has_goals:
+        e_top, e_best, e_mean = [], [], []
+        for rec in records:
+            errs = np.linalg.norm(rec["goals"] - rec["gt"][:, -1][:, None, :], axis=-1)
+            e_top.append(errs[:, 0])
+            e_best.append(errs.min(axis=1))
+            e_mean.append(errs.mean(axis=1))
+        e_top = np.concatenate(e_top)
+        e_best = np.concatenate(e_best)
+        e_mean = np.concatenate(e_mean)
+        print(f"\n{'='*68}\nGOAL PREDICTOR ACCURACY  ({len(e_top)} agents, pixels)\n{'-'*68}")
+        print(f"  First chain's goal error  : mean {e_top.mean():7.2f}   median {np.median(e_top):7.2f}")
+        print(f"  Best-of-K goal error      : mean {e_best.mean():7.2f}   median {np.median(e_best):7.2f}")
+        print(f"  Mean over all K goals     : mean {e_mean.mean():7.2f}   median {np.median(e_mean):7.2f}")
+        print(f"  Ranking gap (first - best): mean {(e_top - e_best).mean():7.2f}"
+              f"   [how much a perfect ranker would recover]")
+        print(f"{'='*68}\n")
 
     # ------------------------------------------------------------------
     # Goal-conditioning fidelity: does chain k actually END at goal k?
@@ -233,33 +229,36 @@ def main():
     # Compared against the goal's own distance to GT, to say whether
     # drift helps (toward GT) or hurts.
     # ------------------------------------------------------------------
-    d_follow, d_goal_gt, d_end_gt = [], [], []
-    for rec in records:
-        endpoints = rec["preds"][:, :, -1, :]          # (n, K, 2)
-        goals = rec["goals"]                            # (n, K, 2)
-        gt_goal = rec["gt"][:, -1][:, None, :]          # (n, 1, 2)
-        d_follow.append(np.linalg.norm(endpoints - goals, axis=-1).ravel())
-        d_goal_gt.append(np.linalg.norm(goals - gt_goal, axis=-1).ravel())
-        d_end_gt.append(np.linalg.norm(endpoints - gt_goal, axis=-1).ravel())
-    d_follow = np.concatenate(d_follow)
-    d_goal_gt = np.concatenate(d_goal_gt)
-    d_end_gt = np.concatenate(d_end_gt)
+    if has_goals:
+        d_follow, d_goal_gt, d_end_gt = [], [], []
+        for rec in records:
+            endpoints = rec["preds"][:, :, -1, :]          # (n, K, 2)
+            goals = rec["goals"]                            # (n, K, 2)
+            gt_goal = rec["gt"][:, -1][:, None, :]          # (n, 1, 2)
+            d_follow.append(np.linalg.norm(endpoints - goals, axis=-1).ravel())
+            d_goal_gt.append(np.linalg.norm(goals - gt_goal, axis=-1).ravel())
+            d_end_gt.append(np.linalg.norm(endpoints - gt_goal, axis=-1).ravel())
+        d_follow = np.concatenate(d_follow)
+        d_goal_gt = np.concatenate(d_goal_gt)
+        d_end_gt = np.concatenate(d_end_gt)
 
-    print(f"{'='*68}\nGOAL-CONDITIONING FIDELITY  ({len(d_follow)} chains, pixels)\n{'-'*68}")
-    print(f"  |chain endpoint - its own goal| : mean {d_follow.mean():7.2f}   "
-          f"median {np.median(d_follow):7.2f}")
-    print(f"  |goal - GT goal|                : mean {d_goal_gt.mean():7.2f}   "
-          f"median {np.median(d_goal_gt):7.2f}")
-    print(f"  |chain endpoint - GT goal|      : mean {d_end_gt.mean():7.2f}   "
-          f"median {np.median(d_end_gt):7.2f}")
-    ratio = d_follow.mean() / max(d_goal_gt.mean(), 1e-6)
-    print(f"{'-'*68}")
-    print(f"  Drift / goal-error ratio: {ratio:.2f}  "
-          f"(<<1 = decoder follows its goal closely; ~1 or more = goal largely ignored)")
-    better = (d_end_gt < d_goal_gt).mean() * 100
-    print(f"  Endpoint closer to GT than its goal was: {better:.1f}% of chains  "
-          f"(>50% = drift tends to help)")
-    print(f"{'='*68}\n")
+        print(f"{'='*68}\nGOAL-CONDITIONING FIDELITY  ({len(d_follow)} chains, pixels)\n{'-'*68}")
+        print(f"  |chain endpoint - its own goal| : mean {d_follow.mean():7.2f}   "
+              f"median {np.median(d_follow):7.2f}")
+        print(f"  |goal - GT goal|                : mean {d_goal_gt.mean():7.2f}   "
+              f"median {np.median(d_goal_gt):7.2f}")
+        print(f"  |chain endpoint - GT goal|      : mean {d_end_gt.mean():7.2f}   "
+              f"median {np.median(d_end_gt):7.2f}")
+        ratio = d_follow.mean() / max(d_goal_gt.mean(), 1e-6)
+        print(f"{'-'*68}")
+        print(f"  Drift / goal-error ratio: {ratio:.2f}  "
+              f"(<<1 = decoder follows its goal closely; ~1 or more = goal largely ignored)")
+        better = (d_end_gt < d_goal_gt).mean() * 100
+        print(f"  Endpoint closer to GT than its goal was: {better:.1f}% of chains  "
+              f"(>50% = drift tends to help)")
+        print(f"{'='*68}\n")
+    else:
+        print("No goal predictor in this checkpoint: no goals to measure or draw.\n")
 
     # ------------------------------------------------------------------
     # Per scene, plot the windows with the most agent motion
@@ -268,28 +267,32 @@ def main():
     for rec in records:
         by_scene.setdefault(rec["scene_id"], []).append(rec)
 
+    first_name = "first: the ranker's pick" if comp["use_ranker"] else "first"
     legend_handles = [
-        Line2D([], [], color=COL_OBS, lw=2.5, label="Observed (3.2s)"),
-        Line2D([], [], color=COL_GT, lw=2.5, ls="--", label="Ground truth (4.8s)"),
-        Line2D([], [], color=COL_TOP1, lw=2.5, label="Predicted traj. (top confidence)"),
+        Line2D([], [], color=COL_OBS, lw=2.5, label=f"Observed ({args.obs_len * 0.4:.1f}s)"),
+        Line2D([], [], color=COL_GT, lw=2.5, ls="--", label=f"Ground truth ({args.pred_len * 0.4:.1f}s)"),
+        Line2D([], [], color=COL_TOP1, lw=2.5, label=f"Predicted traj. ({first_name})"),
         Line2D([], [], color=COL_ORACLE, lw=2.5, ls="-.", label="Predicted traj. (minADE = best path)"),
         Line2D([], [], color=COL_ORACLE, marker="D", ls="none", markerfacecolor="none",
                markeredgewidth=1.8, label="minFDE endpoint (when a different traj.)"),
         Line2D([], [], color=COL_PRED, lw=1.5, alpha=0.6, label="Other predicted traj."),
         Line2D([], [], color=COL_GT, marker="s", ls="none", label="GT goal (true endpoint)"),
-        Line2D([], [], color=COL_TOP1, marker="x", ls="none", markeredgewidth=2.5,
-               label="Predicted goal, top confidence"),
-        Line2D([], [], color=COL_BESTGOAL, marker="x", ls="none", markeredgewidth=2.5,
-               label="Predicted goal, closest to GT (WTA winner)"),
-        Line2D([], [], color=COL_PRED, marker="x", ls="none",
-               label="Predicted goals, other 18"),
     ]
+    if has_goals:
+        legend_handles += [
+            Line2D([], [], color=COL_TOP1, marker="x", ls="none", markeredgewidth=2.5,
+                   label="Predicted goal of the first traj."),
+            Line2D([], [], color=COL_BESTGOAL, marker="x", ls="none", markeredgewidth=2.5,
+                   label="Predicted goal closest to the GT goal"),
+            Line2D([], [], color=COL_PRED, marker="x", ls="none",
+                   label=f"Other predicted goals ({num_prediction} in all)"),
+        ]
 
     def draw_agent(ax, rec, a):
-        """Draw one agent's observation, GT, K predictions and K goals.
+        """Draw one agent's observation, GT, K predictions and, with a goal predictor, K goals.
         Returns a stats dict for the caption."""
         obs, gt, preds = rec["obs"][a], rec["gt"][a], rec["preds"][a]
-        goals = rec["goals"][a]                      # (K, 2), confidence-sorted
+        goals = rec["goals"][a]                      # (K, 2), in the chains' order
         last_obs = obs[-1:]
         gt_line = np.concatenate([last_obs, gt], axis=0)
 
@@ -300,8 +303,7 @@ def main():
         min_ade_k = int(dists.mean(-1).argmin())
         min_fde_k = int(dists[:, -1].argmin())
 
-        # WTA winner GOAL: the predicted goal closest to the GT goal. This is
-        # what the training goal-loss optimizes; it measures the goal
+        # The predicted goal closest to the GT goal: it measures the goal
         # predictor itself, independent of trajectory ranking.
         goal_errs = np.linalg.norm(goals - gt[-1][None], axis=-1)  # (K,)
         best_goal_k = int(goal_errs.argmin())
@@ -326,24 +328,25 @@ def main():
         ax.plot(oracle[:, 0], oracle[:, 1], color=COL_ORACLE, lw=2.5,
                 ls="-.", zorder=6, solid_capstyle="round")
 
-        # top-confidence trajectory (red, drawn last so the model's own choice
-        # stays visible when it overlaps the oracle)
+        # first trajectory (red, drawn last so the model's own choice stays
+        # visible when it overlaps the oracle)
         top1 = np.concatenate([last_obs, preds[0]], axis=0)
         ax.plot(top1[:, 0], top1[:, 1], color="white", lw=4.0, alpha=0.9,
                 zorder=6, solid_capstyle="round")
         ax.plot(top1[:, 0], top1[:, 1], color=COL_TOP1, lw=2.5, zorder=7,
                 solid_capstyle="round")
 
-        # GOALS: faint amber for the rest, orange for the WTA winner,
-        # red for the model's top-confidence pick
-        other = [k for k in range(goals.shape[0]) if k not in (0, best_goal_k)]
-        ax.scatter(goals[other, 0], goals[other, 1], s=30, color=COL_PRED,
-                   marker="x", alpha=0.55, linewidths=1.5, zorder=8)
-        if best_goal_k != 0:
-            ax.scatter(goals[best_goal_k, 0], goals[best_goal_k, 1], s=90,
-                       color=COL_BESTGOAL, marker="x", linewidths=2.8, zorder=9)
-        ax.scatter(goals[0, 0], goals[0, 1], s=90, color=COL_TOP1,
-                   marker="x", linewidths=2.8, zorder=10)
+        # GOALS: faint amber for the rest, orange for the one closest to the
+        # GT goal, red for the first chain's
+        if has_goals:
+            other = [k for k in range(goals.shape[0]) if k not in (0, best_goal_k)]
+            ax.scatter(goals[other, 0], goals[other, 1], s=30, color=COL_PRED,
+                       marker="x", alpha=0.55, linewidths=1.5, zorder=8)
+            if best_goal_k != 0:
+                ax.scatter(goals[best_goal_k, 0], goals[best_goal_k, 1], s=90,
+                           color=COL_BESTGOAL, marker="x", linewidths=2.8, zorder=9)
+            ax.scatter(goals[0, 0], goals[0, 1], s=90, color=COL_TOP1,
+                       marker="x", linewidths=2.8, zorder=10)
 
         ax.scatter(*last_obs[0], s=45, color=COL_OBS, edgecolor="white",
                    lw=1.2, zorder=10)
@@ -367,7 +370,7 @@ def main():
             "best_goal_k": best_goal_k,
             "min_ade_k": min_ade_k,
             "min_fde_k": min_fde_k,
-            "xy": np.concatenate([obs, gt, preds.reshape(-1, 2), goals], axis=0),
+            "xy": np.concatenate([obs, gt, preds.reshape(-1, 2)] + ([goals] if has_goals else []), axis=0),
         }
 
     n_saved = 0
@@ -395,9 +398,9 @@ def main():
         for rank, rec in enumerate(recs[:args.samples_per_scene]):
             if args.focus_agent:
                 # One figure per agent, zoomed — the readable way to inspect
-                # 20 goal markers without 8 agents' worth of clutter.
+                # the K goal markers without several agents' worth of clutter.
                 agents = np.argsort(-rec["move"])[:args.max_agents_per_plot]
-                for slot, a in enumerate(agents):
+                for a in agents:
                     fig, ax = plt.subplots(figsize=(11, 8), dpi=110)
                     ax.imshow(img)
                     st = draw_agent(ax, rec, a)
@@ -411,11 +414,14 @@ def main():
                         f"{scene_id} — window #{rec['sample_idx']}, agent {a}",
                         fontsize=12)
                     caption = (
-                        f"Trajectory:  top-conf ADE {st['ade_top1']:.1f} / FDE {st['fde_top1']:.1f} px"
-                        f"   |   best-of-20  minADE {st['min_ade']:.1f} / minFDE {st['min_fde']:.1f} px\n"
-                        f"Goal:  top-conf error {st['goal_err_top1']:.1f} px"
-                        f"   |   closest of 20 (WTA winner, head {st['best_goal_k']}) {st['goal_err_best']:.1f} px"
+                        f"Trajectory:  first ADE {st['ade_top1']:.1f} / FDE {st['fde_top1']:.1f} px"
+                        f"   |   best-of-{num_prediction}  minADE {st['min_ade']:.1f} / minFDE {st['min_fde']:.1f} px"
                     )
+                    if has_goals:
+                        caption += (
+                            f"\nGoal:  first chain's error {st['goal_err_top1']:.1f} px"
+                            f"   |   closest of {num_prediction} (chain {st['best_goal_k']}) {st['goal_err_best']:.1f} px"
+                        )
                     ax.set_xlabel(caption, fontsize=9.5, labelpad=8)
                     ax.legend(handles=legend_handles, loc="upper right", fontsize=7.5,
                               framealpha=0.88)

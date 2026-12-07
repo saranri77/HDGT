@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Standalone test evaluation for the HDGT Goal-CVAE model.
+Evaluation of an hdgt_full checkpoint.
 
 Loads a checkpoint, runs inference on the chosen split, and saves a full
 metrics report as <checkpoint>_<split>_report.txt next to the checkpoint.
@@ -8,36 +8,34 @@ metrics report as <checkpoint>_<split>_report.txt next to the checkpoint.
 Defaults to the VAL split (the 8 VAL_VIDEOS held out of the train folder).
 The test folder is the final holdout: run it once, at the end, with --split test.
 
-The model is rebuilt as trained: its components (goal predictor, diffusion, refiner, ranker,
-map nodes), the goal distribution's settings, the ranker's settings and the bus setting are
-read from the checkpoint (hdgt_full's, or hdgt_RankNN's: K WTA heads + ranker). ADE/FDE are the
-ranker's first chain (without a ranker: the most likely goal's chain), minADE/minFDE the best of
-the K. The report adds RANKER RESULTS (with a ranker), GOAL HEAD (the K goals in slot order:
-usage, collapse, very-off goals), GOAL DISTRIBUTION (goal distribution only: how much
-probability the true goal gets, peaks, spread, best-of-k by rank, misses, tails) and MAP
-COMPLIANCE (paths entering shapes their agent may not enter).
+The model is rebuilt as trained, from the settings train.py saves in the checkpoint: its sizes, its
+components (prior, goal predictor, diffusion, refiner, ranker, map nodes, map for the paths), the
+goal distribution's and the ranker's settings and the bus setting. Options added after the first
+hdgt_full checkpoints are off in checkpoints from before them. ADE/FDE are the ranker's first chain
+(without a ranker: the most likely goal's chain), minADE/minFDE the best of the K. The report adds
+RANKER RESULTS (with a ranker), MAP COMPLIANCE (paths entering shapes their agent may not enter),
+GOAL HEAD (the K goals in slot order: usage, collapse, very-off goals) and GOAL DISTRIBUTION (goal
+distribution only: how much probability the true goal gets, peaks, spread, best-of-k by rank,
+misses, tails).
 
---goal_pick and its settings override how a goal distribution picks its K goals (tune on val
-without retraining; the report gets its own name). --bus_as_car True tries buses through the car
-weights on a checkpoint trained without it. --biker_top1_mean True gives bikers' ADE/FDE as the
-first chain averaged with its 2 nearest (hdgt_RankNN's option; minADE/minFDE keep the K chains).
-With --baseline_checkpoint (hdgt_full or hdgt_RankNN) both checkpoints are evaluated on the same
-trajectories with the same sampling noise, and a GOAL PREDICTOR vs BASELINE block says, metric by
-metric and per agent type with a paired bootstrap, whether the new one is better.
+Evaluation-only overrides of --checkpoint, each with its own report name: --goal_pick and its
+settings change how a goal distribution picks its K goals (tune on val without retraining);
+--ddim_steps the number of DDIM steps; --bus_as_car True tries buses through the car weights on a
+checkpoint trained without it; --biker_top1_mean True gives bikers' ADE/FDE as the first chain
+averaged with its 2 nearest (minADE/minFDE keep the K chains). With --baseline_checkpoint (another
+hdgt_full checkpoint, e.g. an ablation) both are evaluated on the same trajectories with the same
+sampling noise, and a CHECKPOINT vs BASELINE block says, metric by metric and per agent type with
+a paired bootstrap, whether the checkpoint is better.
 
 Usage:
-    python test_sdd.py --checkpoint logs/Hdgt_goal_DATE/snapshot/best_min_fde.pt
-    python test_sdd.py --checkpoint logs/Hdgt_goal_DATE/snapshot/best_min_fde.pt \
-        --baseline_checkpoint ../hdgt_goal/logs/Hdgt_goal_DATE/snapshot/best_min_fde.pt
-    python test_sdd.py --checkpoint logs/Hdgt_goal_DATE/snapshot/best_min_fde.pt --split test
-
-All architecture flags default to the same values used in train.py.
-Pass any flag explicitly if you trained with a non-default value.
+    python test_sdd.py --checkpoint logs/Hdgt_full_DATE/snapshot/best_min_fde.pt
+    python test_sdd.py --checkpoint logs/Hdgt_full_DATE/snapshot/best_min_fde.pt \
+        --baseline_checkpoint logs/Hdgt_full_noranker_DATE/snapshot/best_min_fde.pt
+    python test_sdd.py --checkpoint logs/Hdgt_full_DATE/snapshot/best_min_fde.pt --split test
 """
 
 import os
 import sys
-import copy
 import time
 import random
 import argparse
@@ -50,8 +48,8 @@ from functools import partial
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["DGLBACKEND"] = "pytorch"
 
-from sdd_dataset import (SDDDataset, SDD_collate_fn, SCALE_FACTOR, AGENT_TYPE_NAMES,
-                         resolve_split_files, rank_image_settings)
+from sdd_dataset import (SDDDataset, SDD_collate_fn, SCALE_FACTOR, resolve_split_files,
+                         rank_image_settings)
 from sdd_dataset import BalancedBatchSampler
 
 
@@ -177,10 +175,10 @@ def ranker_block(ranker_rows, agent_type_lis, num_prediction, pred_len, ranker_d
 
 
 # ---------------------------------------------------------------------------
-# GOAL HEAD diagnostics and the comparison with a baseline goal predictor
+# GOAL HEAD diagnostics and the comparison with a baseline checkpoint
 # ---------------------------------------------------------------------------
 
-# The GOAL PREDICTOR vs BASELINE metrics: key, label, the better direction (None: shown, not
+# The CHECKPOINT vs BASELINE metrics: key, label, the better direction (None: shown, not
 # judged), group. The goal-head metrics come from model.goal_head_summary; the chain errors are at
 # the full horizon, as in STANDARD METRICS. The top-1 group depends on how the chains are ranked,
 # so it is judged only when both checkpoints rank them the same way.
@@ -213,8 +211,8 @@ GOAL_GROUPS = ("dead heads", "collapse", "off goals", "goal accuracy")
 CHAIN_KEYS = ("min_ade", "min_fde", "random_ade", "random_fde", "ade", "fde", "hit1")
 MIN_TRAJ_FOR_VERDICT = 10   # an agent type with fewer trajectories is shown, not judged
 OVERALL_TEXT = {
-    "BETTER": "the new goal predictor is better than the baseline",
-    "WORSE": "the new goal predictor is worse than the baseline",
+    "BETTER": "the checkpoint is better than the baseline",
+    "WORSE": "the checkpoint is worse than the baseline",
     "MIXED": "better in some groups, worse in others (see the groups and the tables below)",
     "NO CLEAR CHANGE": "no group changed beyond its 95% interval",
     "NOT JUDGED": f"fewer than {MIN_TRAJ_FOR_VERDICT} trajectories",
@@ -226,7 +224,7 @@ def map_block(map_rows, agent_type_lis):
     shape their agent may not enter (obstacles for everyone, grass for all but
     pedestrians), with the GT's own rate beside it, since annotated paths clip
     outlines and cross parking areas too. Every path is densified (each step's
-    midpoint added), the same point set the training penalties use."""
+    midpoint added), so a step cannot jump over a thin shape."""
     lines = [
         "MAP COMPLIANCE  (paths entering a shape their agent may not enter, 12 steps)",
         "-" * 80,
@@ -255,14 +253,19 @@ def map_block(map_rows, agent_type_lis):
     return lines
 
 
-def goal_distribution_rows(model, gt, floors_unused=None):
-    """Per trajectory, from the goal distribution of the last batch (model.last_goal_prob): the
-    probability within 0.1 and 0.25 s_n of the true goal, and the number of separate peaks
-    (local maxima holding >= 5% of the mass within 0.15 s_n, merged when closer than 0.3 s_n)"""
-    prob, cv, s = model.last_goal_prob, model.last_goal_cv, model.last_goal_s
+def goal_distribution_rows(model, gt):
+    """Per trajectory, from the goal distribution of the last batch (model.last_goal_prob, over
+    the grid around model.last_goal_centre): the probability within 0.1 and 0.25 s_n of the true
+    goal, and the number of separate peaks (local maxima holding >= 5% of the mass within 0.15 s_n,
+    merged when closer than 0.3 s_n)"""
+    # last_goal_cv: the centre's name in older model.py files (--model_module)
+    centre = getattr(model, "last_goal_centre", None)
+    if centre is None:
+        centre = model.last_goal_cv
+    prob, s = model.last_goal_prob, model.last_goal_s
     grid, cells = model.goal_grid, model.goal_grid_cells
     step = 2.0 * model.goal_grid_range / (cells - 1)
-    r = (gt - cv) / s.unsqueeze(-1)                                         # true goal, grid units
+    r = (gt - centre) / s.unsqueeze(-1)                                     # true goal, grid units
     d = (grid.unsqueeze(0) - r.unsqueeze(1)).norm(dim=-1)                   # (N, G*G)
     near01 = (prob * (d <= 0.1)).sum(dim=1)
     near025 = (prob * (d <= 0.25)).sum(dim=1)
@@ -318,14 +321,12 @@ def distribution_block(goal, dist, agent_type_lis, scale_factor):
     return lines
 
 
-GOAL_ARG_DEFAULTS = {  # train.py's defaults, for checkpoints whose args lack a flag
-    "goal_map_crop": "True", "goal_reach_prior": "True", "goal_grid_cells": 61, "goal_grid_range": 1.5,
-    "goal_heatmap_sigma": 0.075, "goal_crop_cells": 32, "goal_hidden": 128, "goal_pick": "kmeans",
-    "goal_pick_iters": 25, "goal_pick_alpha": 0.5, "goal_pick_reserve": 4, "goal_pick_reserve_alpha": 0.25,
-    "goal_pick_floor": 0.5, "goal_scale_min": 0.2, "goal_scale_class_frac": 0.5, "goal_detach_encoder": "True",
-    "goal_cond_noise": 0.0}
 PICK_FLAGS = ("goal_pick", "goal_pick_iters", "goal_pick_alpha", "goal_pick_reserve", "goal_pick_reserve_alpha",
               "goal_pick_floor")
+# Options added to hdgt_full after its first checkpoints, and their value in a checkpoint from
+# before them
+LATER_OPTIONS = {"decoder_map": False, "refiner_map": False, "path_map_cells": 64,
+                 "use_prior": False, "prior_damping": "speed"}
 
 
 def flag_on(value):
@@ -333,39 +334,44 @@ def flag_on(value):
     return value in (True, "True", "true", "1")
 
 
-def has_weights(checkpoint, prefix):
-    return any(k.startswith(prefix) for k in checkpoint["model_state_dict"])
+def trained_settings(checkpoint):
+    """Every setting a checkpoint was trained with: train.py saves its args in it. An option added
+    after the first hdgt_full checkpoints is off in a checkpoint from before it (LATER_OPTIONS), and
+    a checkpoint from before --use_prior sampled with 20 DDIM steps, whatever its --ddim_steps said
+    (the model did not read the flag then)"""
+    settings = dict(checkpoint["args"])
+    if "use_prior" not in settings:
+        settings["ddim_steps"] = 20
+    for key, value in LATER_OPTIONS.items():
+        settings.setdefault(key, value)
+    return settings
 
 
-def goal_predictor_of(checkpoint):
-    """'heatmap', 'mtp' or None (no goal predictor), from the checkpoint's args, else its weights"""
-    saved = checkpoint.get("args", {})
-    if "use_goal_predictor" in saved and not flag_on(saved["use_goal_predictor"]):
-        return None
-    if saved.get("goal_predictor") in ("heatmap", "mtp"):
-        return saved["goal_predictor"]
-    if "goal_predictor.goal_head.weight" in checkpoint["model_state_dict"]:
-        return "mtp"
-    return "heatmap" if has_weights(checkpoint, "goal_predictor.") else None
+def components_of(settings):
+    """The model's components and the settings the loader and the report need (trained_settings)"""
+    a = settings
+    use_goals = flag_on(a["use_goal_predictor"])
+    return {"goal_predictor": a["goal_predictor"] if use_goals else None,
+            "use_prior": flag_on(a["use_prior"]), "prior_damping": a["prior_damping"],
+            "use_diffusion": flag_on(a["use_diffusion"]), "use_refiner": flag_on(a["use_refiner"]),
+            "use_ranker": flag_on(a["use_ranker"]), "use_map_nodes": flag_on(a["use_map_nodes"]),
+            "bus_as_car": flag_on(a["bus_as_car"]),
+            "decoder_map": flag_on(a["decoder_map"]) and flag_on(a["use_diffusion"]),
+            "refiner_map": flag_on(a["refiner_map"]) and flag_on(a["use_refiner"]),
+            "path_map_cells": int(a["path_map_cells"]),
+            "ranker_map": flag_on(a["ranker_map"]), "ranker_image": flag_on(a["ranker_image"]),
+            "ranker_image_size": int(a["ranker_image_size"]), "ranker_image_px": float(a["ranker_image_px"]),
+            "ranker_models": int(a["ranker_models"]), "ddim_steps": int(a["ddim_steps"]),
+            "obs_len": int(a["obs_len"]), "pred_len": int(a["pred_len"]),
+            "num_prediction": int(a["num_prediction"])}
 
 
-def map_nodes_of(checkpoint):
-    """Whether the checkpoint's encoder has map nodes (hdgt_map_gnn's encoder.map_emb weights)"""
-    return has_weights(checkpoint, "encoder.map_emb")
-
-
-def components_of(model_module, checkpoint):
-    """The model a checkpoint was trained as: its components, its ranker's settings and its bus
-    setting, from its saved args, else its weights (hdgt_RankNN's checkpoints too)"""
-    saved = checkpoint.get("args", {})
-    comp = {"goal_predictor": goal_predictor_of(checkpoint),
-            "use_diffusion": flag_on(saved.get("use_diffusion", has_weights(checkpoint, "diffusion_decoder."))),
-            "use_refiner": flag_on(saved.get("use_refiner", has_weights(checkpoint, "refiner."))),
-            "use_ranker": has_weights(checkpoint, "ranker."),
-            "use_map_nodes": map_nodes_of(checkpoint),
-            "bus_as_car": flag_on(saved.get("bus_as_car", False))}
-    comp.update(model_module.ranker_args_from_checkpoint(checkpoint))
-    return comp
+def path_map_desc_of(comp):
+    """The map for the paths, for the report"""
+    dec = ((f"ON (map tokens of a {comp['path_map_cells']}x{comp['path_map_cells']} crop + point distances)"
+            if comp["decoder_map"] else "OFF") if comp["use_diffusion"] else "n/a (no decoder)")
+    ref = ("ON (point distances)" if comp["refiner_map"] else "OFF") if comp["use_refiner"] else "n/a (no refiner)"
+    return f"decoder {dec}; refiner {ref}"
 
 
 def ranker_desc_of(comp):
@@ -377,91 +383,77 @@ def ranker_desc_of(comp):
              else "TrajRankNN") + (f", with {' and '.join(clues)}" if clues else "") + ", trained with the model")
 
 
-def build_model(model_module, checkpoint, args, device, pick_override=None):
-    """The model rebuilt as the checkpoint was trained (components_of), in eval mode, and those
-    settings. pick_override {flag: value} replaces how a goal distribution picks its K goals.
-    The class statistics behind the s_n floors are loaded into the model (s_n scales the goal
-    distribution's grid)"""
-    model_args = copy.copy(args)
-    saved = checkpoint.get("args", {})
-    for key, default in GOAL_ARG_DEFAULTS.items():
-        setattr(model_args, key, saved.get(key, default))
-    for key, value in (pick_override or {}).items():
-        setattr(model_args, key, value)
-    comp = components_of(model_module, checkpoint)
-    model_args.use_goal_predictor = comp["goal_predictor"] is not None
-    model_args.goal_predictor = comp["goal_predictor"] or "heatmap"
-    for key in ("use_diffusion", "use_refiner", "use_ranker", "use_map_nodes", "ranker_map", "ranker_image",
-                "ranker_image_size", "ranker_image_px", "ranker_models"):
-        setattr(model_args, key, comp[key])
+def prior_desc_of(comp):
+    """The minimum-jerk prior, for the report"""
+    if not comp["use_prior"]:
+        return "OFF"
+    to = "each chain's goal" if comp["goal_predictor"] else "the constant-velocity endpoint (no goals)"
+    use = ("the decoder denoises each chain's deviation from it" if comp["use_diffusion"]
+           else "the K chains start as it")
+    return f"minimum jerk from the observed velocity to {to}, damping {comp['prior_damping']}; {use}"
+
+
+def diffusion_desc_of(comp, ddim_steps):
+    """The diffusion decoder, for the report; ddim_steps: the steps evaluated with"""
+    if comp["use_diffusion"]:
+        return f"ON, {ddim_steps} DDIM steps" + (
+            "" if ddim_steps == comp["ddim_steps"] else f" (set on the command line; trained with {comp['ddim_steps']})")
+    if comp["use_prior"]:
+        return "OFF (the K chains start as the prior)"
+    return "OFF (the K chains start as straight lines to the goals; constant velocity without goals)"
+
+
+def build_model(model_module, checkpoint, settings, device, overrides=None):
+    """The model rebuilt as the checkpoint was trained (settings: trained_settings), in eval mode.
+    overrides {flag: value} replace settings for the evaluation (how a goal distribution picks
+    its K goals, --ddim_steps). The class statistics behind the s_n floors are loaded into the
+    model (s_n scales the goal grid and the map crops)"""
+    model_args = argparse.Namespace(**{**settings, **(overrides or {})})
     model_args.scale_factor = SCALE_FACTOR
     model = model_module.HDGT_model(input_dim=8, args=model_args)
     model.load_state_dict(checkpoint["model_state_dict"])
-    if "goal_class_scale" in checkpoint:
-        model.goal_class_scale.load(checkpoint["goal_class_scale"], checkpoint.get("goal_class_count"))
-    elif model_args.use_goal_predictor and model_args.goal_predictor == "heatmap":
-        raise RuntimeError("this goal-distribution checkpoint has no class statistics (goal_class_scale): "
-                           "its s_n floors, and so its goal grid, cannot be rebuilt")
+    if "goal_class_scale" not in checkpoint:
+        raise RuntimeError("the checkpoint has no class statistics (goal_class_scale): its s_n floors cannot "
+                           "be rebuilt")
+    model.goal_class_scale.load(checkpoint["goal_class_scale"], checkpoint.get("goal_class_count"))
     model.to(device)
     model.eval()
-    return model, comp
+    return model
 
 
-def goal_settings(checkpoint, pick_override=None):
-    """The goal predictor a checkpoint was trained with, from its saved args and weights, for the report"""
-    a = checkpoint.get("args", {})
-    kind = goal_predictor_of(checkpoint)
-    if kind is None:
+def goal_settings(settings, pick_override=None):
+    """The goal predictor a checkpoint was trained with (trained_settings), for the report"""
+    a = {**settings, **(pick_override or {})}
+    if not flag_on(a["use_goal_predictor"]):
         return "none (--use_goal_predictor False: the chains are not goal-conditioned)"
-    if kind == "heatmap":
-        g = {**GOAL_ARG_DEFAULTS, **{k: v for k, v in a.items() if k in GOAL_ARG_DEFAULTS}, **(pick_override or {})}
-        pick = g["goal_pick"] + {"flat": f" (p^{g['goal_pick_alpha']})",
-                                 "reserve": f" ({g['goal_pick_reserve']} for rare futures)",
-                                 "sinkhorn": f" (floor {g['goal_pick_floor']})"}.get(g["goal_pick"], "")
-        text = (f"goal distribution, {g['goal_grid_cells']}x{g['goal_grid_cells']} cells over +-{g['goal_grid_range']} s_n "
-                f"(sigma {g['goal_heatmap_sigma']}), map crop {g['goal_map_crop']}, reachability prior "
-                f"{g['goal_reach_prior']}; K goals picked by {pick}"
+    if a["goal_predictor"] == "heatmap":
+        pick = a["goal_pick"] + {"flat": f" (p^{a['goal_pick_alpha']})",
+                                 "reserve": f" ({a['goal_pick_reserve']} for rare futures)",
+                                 "sinkhorn": f" (floor {a['goal_pick_floor']})"}.get(a["goal_pick"], "")
+        text = (f"goal distribution, {a['goal_grid_cells']}x{a['goal_grid_cells']} cells over +-{a['goal_grid_range']} s_n "
+                f"around the constant-velocity endpoint (sigma {a['goal_heatmap_sigma']}), map crop {a['goal_map_crop']}, reachability "
+                f"prior {a['goal_reach_prior']}; K goals picked by {pick}"
                 + (" [picking set on the command line]" if pick_override else ""))
-    elif "goal_assign" in a:
-        text = f"K WTA heads, trained in hdgt_goal_sinkhorn with --goal_assign {a['goal_assign']}"
     else:
         text = "K WTA heads (top-3 -> top-1)"
-    if a.get("goal_detach_encoder", True) in (False, "False", "false", "0"):
+    if not flag_on(a.get("goal_detach_encoder", True)):
         text += ", goal loss also trains the encoder"
     if float(a.get("goal_cond_noise", 0.0) or 0.0) > 0:
         text += f", decoder trained on noisy goals (RMS {a['goal_cond_noise']} s_n)"
     return text
 
 
-def penalty_settings(checkpoint):
-    """The map penalties a checkpoint was trained with, for the report"""
-    a = checkpoint.get("args", {})
-    parts = [p for p in ("goal", "diffusion", "refiner") if flag_on(a.get(p + "_map_penalty", False))]
-    if "use_map_penalty" in a and not flag_on(a["use_map_penalty"]):
-        parts = []
-    if not parts:
-        return "none"
-    return (", ".join(f"{p} (weight {a.get(p + '_map_penalty_weight', 0.1)})" for p in parts)
-            + f"; GT-entered shapes exempt: {a.get('map_penalty_gt_exempt', True)}")
+def goal_scale(model, model_module, agent_types, pred_len):
+    """s_n of every target of the last batch, as the model computed it (model.last_goal_s). A
+    model.py that stashed it only for the goal distribution (an older run's, through
+    --model_module) gets it rebuilt from the observed track and the model's class floors"""
+    s = getattr(model, "last_goal_s", None)
+    if s is None:
+        s = model_module.motion_scale(model.last_target_obs, model.goal_class_floors()[agent_types], pred_len)
+    return s.cpu().numpy()
 
 
-def checkpoint_floors(model_module, checkpoint):
-    """The class floors of s_n, (6,) scaled, from the checkpoint's class statistics (train.py's
-    goal_scale_extra) and its --goal_scale_min / --goal_scale_class_frac, and where they come
-    from. A checkpoint without the statistics (trained before this version) gets the global floor"""
-    a = checkpoint.get("args", {})
-    scale_min = float(a.get("goal_scale_min", 0.2))
-    if "goal_class_scale" not in checkpoint:
-        return (torch.full((6,), scale_min),
-                f"--goal_scale_min {scale_min:g} for every class (no class statistics in the checkpoint)")
-    stats = model_module.GoalClassScale(6)
-    stats.load(checkpoint["goal_class_scale"], checkpoint.get("goal_class_count"))
-    floors = model_module.class_floors(stats.scale, stats.count, scale_min,
-                                       float(a.get("goal_scale_class_frac", 0.5)))
-    return floors, "the checkpoint's class floors"
-
-
-def evaluate(model, model_module, loader, args, device, agent_type_lis, length_lis, metric_type_lis, floors):
+def evaluate(model, model_module, loader, args, device, agent_type_lis, length_lis, metric_type_lis):
     """One pass over the split. It reseeds first, so every pass draws the same sampling noise (a
     baseline's chains get the new checkpoint's noise). Returns the standard-metric meters, the
     ranker rows (with a ranker) and, in batch order, the per-trajectory inputs of the GOAL HEAD
@@ -488,7 +480,6 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
     dist_rows = []
     # Map compliance: each chain's and the GT's deepest point inside a forbidden shape, px
     map_rows = {at: [] for at in agent_type_lis}
-    floors = floors.to(device)
 
     print(f"\nRunning inference ...")
     t0 = time.time()
@@ -541,7 +532,7 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
                 perr_np = model.last_pred_error.cpu().numpy()   # (N, K), already pixels: no SCALE_FACTOR
 
             # The goal heads in head order and every chain's error, for the GOAL HEAD block and the
-            # comparison; s_n from the observed positions and the checkpoint's class floors
+            # comparison; s_n as the model computed it
             labels_np, masks_np = label_pos.cpu().numpy(), label_mask.cpu().numpy()
             ade_all, fde_all = chain_errors(pred_positions, labels_np, masks_np, scale_factor=SCALE_FACTOR)
             goal_logits = model.last_goal_logits
@@ -551,8 +542,7 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
                 "conf": goal_logits.cpu().numpy() if goal_logits is not None else None,
                 "gt": labels_np[:, -1],
                 "goal_valid": masks_np[:, -1] != 0,    # no true goal without the last step
-                "s": model_module.motion_scale(model.last_target_obs, floors[agent_types],
-                                               args.pred_len).cpu().numpy(),
+                "s": goal_scale(model, model_module, agent_types, args.pred_len),
                 "cls": agent_types.cpu().numpy(),
                 "ade": ade_all,                                                      # (N, K) px
                 "fde": fde_all,
@@ -680,7 +670,7 @@ def overall_verdict(group_verdicts):
 
 def compare_lines(arrays_new, arrays_base, cls, model_module, agent_type_lis, split, pred_len,
                   n_bootstrap, seed, new_info, base_info, same_ranking, goals_ok=True):
-    """The GOAL PREDICTOR vs BASELINE block. arrays_new / arrays_base: comparison_arrays of the two
+    """The CHECKPOINT vs BASELINE block. arrays_new / arrays_base: comparison_arrays of the two
     passes over the same trajectories, cls (n,) their agent types; new_info / base_info: (path,
     description lines); same_ranking: both rank their chains the same way (the top-1 group);
     goals_ok False (a model without a goal predictor): the goal metrics are not judged"""
@@ -730,7 +720,7 @@ def compare_lines(arrays_new, arrays_base, cls, model_module, agent_type_lis, sp
         return "--" if interval is None else f"[{text(interval[0], True)}, {text(interval[1], True)}]"
 
     lines = [
-        f"GOAL PREDICTOR vs BASELINE  ({split.upper()} split, {pred_len} steps = {pred_len * 0.4:.1f}s, pixels)",
+        f"CHECKPOINT vs BASELINE  ({split.upper()} split, {pred_len} steps = {pred_len * 0.4:.1f}s, pixels)",
         "-" * 80,
     ]
     for tag, (path, desc) in (("new", new_info), ("baseline", base_info)):
@@ -795,16 +785,16 @@ def compare_lines(arrays_new, arrays_base, cls, model_module, agent_type_lis, sp
 # ---------------------------------------------------------------------------
 
 def comparison_block(recorder, agent_type_lis, length_lis, metric_keys, num_prediction, split):
-    """The trajectory metrics of the report -- the same in every version (keep them in sync)
+    """The trajectory metrics of the report
 
     recorder holds one AverageMeter per (agent type, horizon, metric), keyed
-    "<TYPE>_<steps>_<metric>"; metric_keys maps ADE, FDE, minADE and minFDE to this version's
+    "<TYPE>_<steps>_<metric>"; metric_keys maps ADE, FDE, minADE and minFDE to the recorder's
     metric names. All numbers are in pixels.
 
     STANDARD METRICS are the ones published SDD results report: at the full horizon (the last of
     length_lis), ADE averages the error over every predicted step and FDE takes the last step.
-    ADE/FDE: the version's first trajectory (its top-ranked one, or its first sample when it
-    ranks none); minADE/minFDE: the best of the K, each chosen on its own. Sample-weighted: every
+    ADE/FDE: the model's first trajectory (the ranker's pick, or its first chain without a
+    ranker); minADE/minFDE: the best of the K, each chosen on its own. Sample-weighted: every
     trajectory counts once, whatever its agent type (on val, its minADE / minFDE are what
     best_min_ade.pt / best_min_fde.pt were chosen on). Type-averaged: every agent type with
     trajectories weighs the same. INTERMEDIATE HORIZONS: the same metrics at the shorter
@@ -841,15 +831,15 @@ def comparison_block(recorder, agent_type_lis, length_lis, metric_keys, num_pred
 
     header = f"    {'':<22}{'N':>6}" + "".join(f"{name:>10}" for name in names)
     lines = [
-        "STANDARD METRICS  (as in published SDD results; the same in all 9 versions)",
+        "STANDARD METRICS  (as in published SDD results)",
         "-" * 80,
         f"  {split.upper()} split, {total} trajectories, K = {num_prediction} (--num_prediction), "
         "errors in pixels",
         f"  Horizon: all {full} predicted steps ({full * 0.4:.1f} s). ADE: mean error over the "
         f"{full} steps;",
         f"  FDE: error at step {full}.",
-        "  ADE, FDE      : the version's first trajectory (top-ranked, or its first",
-        "                  sample when it ranks none)",
+        "  ADE, FDE      : the model's first trajectory (the ranker's pick, or its first",
+        "                  chain without a ranker)",
         f"  minADE, minFDE: the best of the {num_prediction} trajectories, picked separately for each",
         "",
         "  Sample-weighted (every trajectory counts once):",
@@ -880,7 +870,7 @@ def comparison_block(recorder, agent_type_lis, length_lis, metric_keys, num_pred
 
 
 def main():
-    parser = argparse.ArgumentParser("HDGT Goal-CVAE — Test Evaluation")
+    parser = argparse.ArgumentParser("hdgt_full evaluation")
     parser.add_argument("--checkpoint", type=str, required=True,
                         help="Path to the checkpoint, e.g. best_min_fde.pt or best_min_ade.pt")
     parser.add_argument("--data_folder", type=str, default="../sdd/",
@@ -893,33 +883,19 @@ def main():
     parser.add_argument("--num_worker", type=int, default=4)
     parser.add_argument("--gpu", type=int, default=0, help="-1 for CPU")
     parser.add_argument("--seed", type=int, default=42, help="random seed for reproducibility")
-
-    # Architecture — must match what was used during training
-    parser.add_argument("--obs_len", type=int, default=8)
-    parser.add_argument("--pred_len", type=int, default=12)
-    parser.add_argument("--hidden_dim", type=int, default=256)
-    parser.add_argument("--head_dim", type=int, default=32)
-    parser.add_argument("--num_of_gnn_layer", type=int, default=6)
-    parser.add_argument("--diffusion_steps", type=int, default=100)
-    parser.add_argument("--diffusion_layers", type=int, default=6)
-    parser.add_argument("--ddim_steps", type=int, default=20)
-    parser.add_argument("--num_prediction", type=int, default=20)
-    parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--agent_drop", type=float, default=0.0)
-    parser.add_argument("--use_refiner", type=str, default="True")
     parser.add_argument("--model_module", type=str, default="model",
-                        help="model file to load (model = model.py) — must match the checkpoint")
-    # Unused at test time but needed to instantiate the model
-    parser.add_argument("--goal_loss_weight", type=float, default=0.5)
-    parser.add_argument("--goal_curriculum_epochs", type=int, default=5)
-    # Everything about the model (components, ranker, bus setting) is read from the checkpoint
+                        help="the model file to load (model = model.py); another one, e.g. the model.py "
+                             "train.py copied into an older run's log folder, must take the same settings")
+    # Everything about the model is read from the checkpoint. The options below change how
+    # --checkpoint is evaluated (not the baseline), each with its own report name.
+    # DDIM steps: the checkpoint's unless given
+    parser.add_argument("--ddim_steps", type=int, default=None)
     # Buses through the car weights: the checkpoint's setting by default; True on a checkpoint
-    # trained without it tries that on the trained weights (the report gets its own name)
+    # trained without it tries that on the trained weights
     parser.add_argument("--bus_as_car", type=str, default=None)
     # Bikers' single answer (ADE/FDE): the first chain averaged with its 2 nearest chains.
     # Evaluation only; the K chains (minADE/minFDE) stay as returned
     parser.add_argument("--biker_top1_mean", type=str, default="False")
-    # The previous goal predictor, compared with --checkpoint (GOAL PREDICTOR vs BASELINE)
     # How a goal-distribution checkpoint picks its K goals: the checkpoint's own unless given
     parser.add_argument("--goal_pick", type=str, default=None, choices=["kmeans", "flat", "reserve", "sinkhorn"])
     parser.add_argument("--goal_pick_iters", type=int, default=None)
@@ -928,14 +904,13 @@ def main():
     parser.add_argument("--goal_pick_reserve_alpha", type=float, default=None)
     parser.add_argument("--goal_pick_floor", type=float, default=None)
     parser.add_argument("--baseline_checkpoint", type=str, default=None,
-                        help="checkpoint of the previous goal predictor, e.g. one of hdgt_goal's best_min_fde.pt "
-                             "or a --goal_predictor mtp run (mtp and map nodes are read from its weights): evaluated on the same trajectories with "
-                             "the same noise and compared with --checkpoint. Everything about it is read from it")
+                        help="another hdgt_full checkpoint (e.g. an ablation), evaluated on the same trajectories "
+                             "with the same noise and compared with --checkpoint (CHECKPOINT vs BASELINE). "
+                             "Everything about it is read from it")
     parser.add_argument("--n_bootstrap", type=int, default=1000,
                         help="paired bootstrap resamples behind the comparison's 95%% intervals")
 
     args = parser.parse_args()
-    args.use_refiner = (args.use_refiner == "True")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -954,7 +929,7 @@ def main():
             sys.exit(1)
 
     print("=" * 80)
-    print("HDGT Goal-CVAE — Test Evaluation")
+    print("hdgt_full — evaluation")
     print("=" * 80)
     print(f"Checkpoint : {args.checkpoint}")
     print(f"Device     : {device}")
@@ -963,9 +938,8 @@ def main():
     saved_epoch = checkpoint.get("epoch", "?")
     saved_val   = checkpoint.get("val_loss", float("nan"))
     saved_metric = checkpoint.get("select_metric", "min_fde")
-    # Checkpoints written before the val split existed were selected on the test
-    # set. Absent stamp therefore means "test", not "unknown" — assume the worse
-    # of the two so a stale checkpoint cannot pass itself off as clean.
+    # A checkpoint without the stamp counts as selected on the test set, the worse of the two,
+    # so it cannot pass itself off as clean
     select_split = checkpoint.get("select_split", "test")
     print(f"Saved epoch: {saved_epoch}   |   selected on {saved_metric} = "
           f"{saved_val:.4f} px  (on the {select_split.upper()} split)")
@@ -974,14 +948,28 @@ def main():
               "from it are\n         optimistic. Retrain with --use_val_split True "
               "for a clean final result.")
 
-    # The model as trained: its components, the goal distribution's and the ranker's settings
+    # The model as trained, with the evaluation overrides
     model_module = importlib.import_module(args.model_module)
+    settings = trained_settings(checkpoint)
+    comp = components_of(settings)
     pick_override = {key: getattr(args, key) for key in PICK_FLAGS if getattr(args, key) is not None}
-    model, comp = build_model(model_module, checkpoint, args, device, pick_override)
+    overrides = dict(pick_override)
+    if args.ddim_steps is not None:
+        overrides["ddim_steps"] = args.ddim_steps
+    ddim_steps = int(overrides.get("ddim_steps", comp["ddim_steps"]))
+    model = build_model(model_module, checkpoint, settings, device, overrides)
+    floors = model.goal_class_floors().cpu()
     ranker_desc = ranker_desc_of(comp)
+    # The loader and the metrics: the checkpoint's horizon and K
+    args.obs_len, args.pred_len, args.num_prediction = comp["obs_len"], comp["pred_len"], comp["num_prediction"]
     base_comp = None
     if args.baseline_checkpoint is not None:
-        base_comp = components_of(model_module, torch.load(args.baseline_checkpoint, map_location="cpu"))
+        base_comp = components_of(trained_settings(torch.load(args.baseline_checkpoint, map_location="cpu")))
+        for key in ("obs_len", "pred_len", "num_prediction"):
+            if base_comp[key] != comp[key]:
+                print(f"ERROR: the baseline was trained with --{key} {base_comp[key]}, the checkpoint with "
+                      f"{comp[key]}: they cannot be compared on the same trajectories")
+                sys.exit(1)
     # The loader: map nodes when either model has them (a model without them reads the agent
     # nodes and edges only); the image patches when either ranker reads them; the bus setting the
     # checkpoint was trained with unless --bus_as_car is given, and the baseline must agree
@@ -1001,14 +989,13 @@ def main():
         sys.exit(1)
     args.biker_top1_mean = flag_on(args.biker_top1_mean)
     on = lambda v: "ON" if v else "OFF"
-    print(f"Model loaded — goal predictor={comp['goal_predictor'] or 'OFF'}, diffusion={on(comp['use_diffusion'])}, "
-          f"refiner={on(comp['use_refiner'])}, ranker={ranker_desc}, map nodes={on(comp['use_map_nodes'])}, "
+    print(f"Model loaded — prior={on(comp['use_prior'])}, goal predictor={comp['goal_predictor'] or 'OFF'}, "
+          f"diffusion={on(comp['use_diffusion'])}, refiner={on(comp['use_refiner'])}, ranker={ranker_desc}, "
+          f"map nodes={on(comp['use_map_nodes'])}, map for the paths: {path_map_desc_of(comp)}, "
           f"K={args.num_prediction}")
 
-    # The goal predictor it was trained with, and the class floors of s_n (GOAL HEAD block)
-    goal_desc = goal_settings(checkpoint, pick_override)
-    penalty_desc = penalty_settings(checkpoint)
-    floors, floors_source = checkpoint_floors(model_module, checkpoint)
+    # The goal predictor it was trained with
+    goal_desc = goal_settings(settings, pick_override)
     rho = model_module.GOAL_CLOSE_RHO
     print(f"Goal predictor: {goal_desc}")
     del checkpoint
@@ -1035,8 +1022,8 @@ def main():
 
     test_dataset = SDDDataset(test_files, obs_len=args.obs_len, pred_len=args.pred_len,
                               rank_image=rank_image_settings(args))
-    # Balanced batches as in the original HDGT, the same in every version: no shuffling, and the
-    # left-over samples as a last batch, so every trajectory is evaluated
+    # Balanced batches as in the original HDGT: no shuffling, and the left-over samples as a last
+    # batch, so every trajectory is evaluated
     test_sizes = np.array([sample['agent_feature'].shape[0] for sample in test_dataset.samples])
     test_sampler = BalancedBatchSampler(test_sizes, seed_num=args.seed, gpu=0, gpu_cnt=1,
                                         batch_size=args.batch_size, is_train=False, keep_remainder=True)
@@ -1057,7 +1044,7 @@ def main():
     metric_type_lis = ["ade", "fde", "min_ade", "min_fde"]
 
     new = evaluate(model, model_module, test_loader, args, device, agent_type_lis, length_lis,
-                   metric_type_lis, floors)
+                   metric_type_lis)
     del model
 
     base = None
@@ -1067,14 +1054,16 @@ def main():
         print(f"\nBaseline   : {args.baseline_checkpoint}")
         base_checkpoint = torch.load(args.baseline_checkpoint, map_location="cpu")
         base_epoch = base_checkpoint.get("epoch", "?")
-        base_goal_desc = goal_settings(base_checkpoint)
         # Everything about it from itself
-        base_model, base_comp = build_model(model_module, base_checkpoint, args, device)
+        base_settings = trained_settings(base_checkpoint)
+        base_goal_desc = goal_settings(base_settings)
+        base_model = build_model(model_module, base_checkpoint, base_settings, device)
         base_ranker_desc = ranker_desc_of(base_comp)
         del base_checkpoint
-        print(f"Baseline loaded — ranker={base_ranker_desc}; goal predictor: {base_goal_desc}")
+        print(f"Baseline loaded — prior={on(base_comp['use_prior'])}, ranker={base_ranker_desc}; "
+              f"goal predictor: {base_goal_desc}")
         base = evaluate(base_model, model_module, test_loader, args, device, agent_type_lis, length_lis,
-                        metric_type_lis, floors)
+                        metric_type_lis)
         del base_model
 
     # ------------------------------------------------------------------
@@ -1085,7 +1074,7 @@ def main():
 
     lines += [
         sep,
-        f"HDGT Goal-CVAE — Evaluation Report ({args.split.upper()} split)",
+        f"hdgt_full — Evaluation Report ({args.split.upper()} split)",
         sep,
         f"Checkpoint  : {os.path.abspath(args.checkpoint)}",
         f"Saved epoch : {saved_epoch}",
@@ -1096,20 +1085,21 @@ def main():
         f"Eval samples: {len(test_dataset)}",
         f"Scale factor: {SCALE_FACTOR}  (metrics in original pixel coordinates)",
         f"K samples   : {args.num_prediction}",
-        f"Refiner     : {'ON' if comp['use_refiner'] else 'OFF'}",
+        f"Prior       : {prior_desc_of(comp)}",
         f"Goal pred.  : {goal_desc}",
-        f"Diffusion   : {'ON' if comp['use_diffusion'] else 'OFF (the K chains start as straight lines to the goals; constant velocity without goals)'}",
+        f"Diffusion   : {diffusion_desc_of(comp, ddim_steps)}",
+        f"Refiner     : {'ON' if comp['use_refiner'] else 'OFF'}",
         f"Ranker      : {ranker_desc}",
         f"Map nodes   : {'ON (shapes in the encoder graph)' if comp['use_map_nodes'] else 'OFF'}",
-        f"Map penalty : {penalty_desc} (in training)",
+        f"Map, paths  : {path_map_desc_of(comp)}",
         f"Buses       : {'through the car weights' if args.bus_as_car else 'their own weights'}"
         + ("" if args.bus_as_car == trained_bus_as_car else
            f" (trained with {'the car' if trained_bus_as_car else 'their own'} weights)"),
-        f"s_n floors  : {floors_source}",
+        "s_n floors  : the checkpoint's class floors",
     ]
     if base is not None:
         lines.append(f"Baseline    : {os.path.abspath(args.baseline_checkpoint)}  "
-                     f"(see GOAL PREDICTOR vs BASELINE)")
+                     f"(see CHECKPOINT vs BASELINE)")
     if args.biker_top1_mean:
         lines += ["Top-1       : bikers: the first chain averaged with its 2 nearest",
                   "              (ADE/FDE and map top-1; the ranker table keeps its first chain)"]
@@ -1146,10 +1136,12 @@ def main():
         print(f"\nComparing with the baseline (paired bootstrap, {args.n_bootstrap} resamples) ...")
         base_goal = base["goal"]
         # Both passes must have seen the same trajectories in the same order
-        for key in ("gt", "cls", "s", "goal_valid"):
+        for key in ("gt", "cls", "goal_valid"):
             if not np.array_equal(goal[key], base_goal[key]):
                 raise RuntimeError(f"The checkpoint and the baseline passes saw different trajectories "
                                    f"('{key}' differs); the comparison would be meaningless.")
+        # s_n (and so r_n) is the checkpoint's for both, so a goal metric scaled by it compares alike
+        base_goal = dict(base_goal, s=goal["s"])
         valid = (goal["goal_valid"] & ~np.isnan(goal["ade"]).any(axis=1) & ~np.isnan(goal["fde"]).any(axis=1)
                  & ~np.isnan(base_goal["ade"]).any(axis=1) & ~np.isnan(base_goal["fde"]).any(axis=1))
         same_ranking = new["use_ranker"] == base["use_ranker"]
@@ -1173,12 +1165,12 @@ def main():
     print("\n" + report)
 
     save_dir  = os.path.dirname(os.path.abspath(args.checkpoint))
-    # One file per split, so a val run never overwrites the final test report
     # One file per split, and per evaluation variant (another bus setting, the bikers' averaged
     # top-1, picking set on the command line), so a val run never overwrites another report
     variant = (("" if args.bus_as_car == trained_bus_as_car else ("_bus_as_car" if args.bus_as_car else "_bus_own"))
                + ("_biker_mean" if args.biker_top1_mean else "")
-               + (f"_pick_{pick_override.get('goal_pick', 'set')}" if pick_override else ""))
+               + (f"_pick_{pick_override.get('goal_pick', 'set')}" if pick_override else "")
+               + ("" if ddim_steps == comp["ddim_steps"] else f"_ddim{ddim_steps}"))
     save_path = os.path.join(save_dir, f"{os.path.splitext(os.path.basename(args.checkpoint))[0]}"
                                        f"_{args.split}{variant}_report.txt")
     with open(save_path, "w") as f:
