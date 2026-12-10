@@ -110,6 +110,8 @@ parser.add_argument('--num_prediction', type=int, default=20, help='number of tr
 #### Diffusion Parameters
 parser.add_argument('--diffusion_steps', type=int, default=100, help='diffusion timesteps')
 parser.add_argument('--diffusion_layers', type=int, default=6, help='transformer layers')
+parser.add_argument('--diffusion_start', type=int, default=None, help="the timestep (of --diffusion_steps) the reverse diffusion starts from: the chains start at the prior plus that step's noise (std sqrt(1 - alpha_bar): 0.475 at 30 of 100, 0.333 at 20) and run only the DDIM steps below it; training draws t below it too. Default: 30 with --use_prior (the prior replaces the pure-noise start), the last step (pure noise) without it")
+parser.add_argument('--decoder_target', type=str, default="deviation", choices=["deviation", "noise"], help="what the diffusion decoder's network outputs: deviation = the clean deviation from the prior (the velocity itself without the prior), trained with Min-SNR weighting; noise = the noise mixed into it")
 parser.add_argument('--ddim_steps', type=int, default=20, help='DDIM steps of the K chains, in training (the chains the refiner and the ranker learn from) and at inference; must divide --diffusion_steps')
 
 #### The minimum-jerk prior (model.min_jerk_prior): each chain's path from the observed velocity to its goal
@@ -385,7 +387,12 @@ def main():
     else:
         prior_desc = "OFF (the decoder starts from pure noise)" if flag_on(args.use_diffusion) else "OFF"
     if flag_on(args.use_diffusion):
-        diff_desc = f"ON, {args.ddim_steps} DDIM steps"
+        start = importlib.import_module("model").diffusion_start_of(args)
+        run = sum(1 for t in range(0, args.diffusion_steps, args.diffusion_steps // args.ddim_steps) if t < start)
+        diff_desc = (f"ON, {args.ddim_steps} DDIM steps over the schedule; "
+                     + (f"starts at t={start} from the prior plus noise ({run} steps)" if start < args.diffusion_steps
+                        else "starts from pure noise")
+                     + f"; the network outputs the {args.decoder_target}")
     elif prior_on:
         diff_desc = "OFF (the K chains start as the prior's paths)"
     else:
@@ -481,6 +488,8 @@ def main_worker(gpu, gpu_count, global_seed, args):
     if args.ranker_image and model_module.RANK_PATCH_BEHIND != RANK_PATCH_BEHIND:
         raise RuntimeError("model.RANK_PATCH_BEHIND and sdd_dataset.RANK_PATCH_BEHIND differ")
 
+    # Saved resolved, so a checkpoint keeps the start it was trained with whatever the default becomes
+    args.diffusion_start = model_module.diffusion_start_of(args)
     model = model_module.HDGT_model(input_dim=8, args=args)
     model.apply(model_module.weights_init)
     # weights_init re-randomizes every Linear, including the diffusion decoder's output layer,
@@ -511,6 +520,11 @@ def main_worker(gpu, gpu_count, global_seed, args):
         for k in ("decoder_map", "refiner_map", "use_prior"):
             if flag_on(saved.get(k, False)) != flag_on(getattr(args, k)):
                 differ[k] = flag_on(saved.get(k, False))
+        # Absent in checkpoints from before them: the noise as the output, from pure noise
+        if saved.get("decoder_target", "noise") != args.decoder_target:
+            differ["decoder_target"] = saved.get("decoder_target", "noise")
+        if int(saved.get("diffusion_start", saved.get("diffusion_steps", 100))) != args.diffusion_start:
+            differ["diffusion_start"] = int(saved.get("diffusion_start", saved.get("diffusion_steps", 100)))
         if flag_on(args.decoder_map) and int(saved.get("path_map_cells", args.path_map_cells)) != args.path_map_cells:
             differ["path_map_cells"] = saved["path_map_cells"]
         if args.use_prior and saved.get("prior_damping", "speed") != args.prior_damping:

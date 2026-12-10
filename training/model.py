@@ -19,7 +19,9 @@ The full HDGT model, every component behind a flag (train.py's defaults in brack
                   goals are picked from it (--goal_pick). mtp: K winner-takes-all goal heads.
                   Off: no goals anywhere
   diffusion       (--use_diffusion [True]) K goal-conditioned DDIM chains (TransformerDiffusion-
-                  Decoder, --ddim_steps [20]); off: the prior's paths to the K goals
+                  Decoder, --ddim_steps [20]; it outputs the clean deviation from the prior,
+                  --decoder_target [deviation]; with the prior it starts from the prior at
+                  --diffusion_start [30] instead of from pure noise); off: the prior's paths to the K goals
                   (--use_prior), or straight lines to them (constant velocity without goals)
   refiner         (--use_refiner [True]) DiffusionRefiner on the K chains
   ranker          (--use_ranker [True]) --ranker_models TrajRankNNs with map features and the
@@ -874,6 +876,22 @@ PRIOR_DAMPINGS = ("speed", "type", "none")
 # split: the damped path's ADE 16.9% below the straight line's (bikers 28.3%)
 PRIOR_SPEED_DAMPING = (0.2501, 0.2427)
 PRIOR_TYPE_DAMPING = (0.25, 0.50, 0.30, 0.35, 0.35, 0.40)
+# The prior replaces the pure-noise start: with --use_prior the reverse diffusion starts at this
+# timestep (of --diffusion_steps 100), from the prior plus that step's noise (std 0.475, about
+# twice the deviation the decoder learns), unless --diffusion_start says otherwise. Started at the
+# last step instead, the noise (std 1) is five times the deviation and wipes the prior out: the
+# signal-to-noise ratio stays below 1 down to t = 15
+PRIOR_DIFFUSION_START = 30
+
+
+def diffusion_start_of(args):
+    """The timestep the reverse diffusion starts from (--diffusion_start): unset, PRIOR_DIFFUSION_START
+    with the prior and the last step (pure noise) without it"""
+    start = getattr(args, 'diffusion_start', None)
+    if start is not None:
+        return int(start)
+    steps = int(getattr(args, 'diffusion_steps', 100))
+    return min(PRIOR_DIFFUSION_START, steps) if flag_on(getattr(args, 'use_prior', True)) else steps
 
 
 def prior_velocity(obs_pos):
@@ -2078,18 +2096,29 @@ class DiffusionSchedule(nn.Module):
         return sqrt_alpha_cumprod_t * x_0 + sqrt_one_minus_alpha_cumprod_t * noise
 
 
+DECODER_TARGETS = ("deviation", "noise")   # --decoder_target
+MIN_SNR_GAMMA = 5.0                         # --decoder_target deviation: the loss weight min(SNR_t, 5)
+
+
 class TransformerDiffusionDecoder(nn.Module):
     """Transformer diffusion decoder: each agent's future as per-step VELOCITIES (scaled units,
     the agent's frame), denoised by DDIM and conditioned on the agent's encoder feature, its type,
     a goal (zero without a goal predictor), its neighbours (cross-attention) and, with
     --decoder_map, the map. With --use_prior it denoises each chain's deviation from the
-    minimum-jerk path to that chain's goal (min_jerk_prior) instead of the velocities themselves."""
+    minimum-jerk path to that chain's goal (min_jerk_prior) instead of the velocities themselves,
+    starting from the prior (diffusion_start_of). --decoder_target deviation: the network outputs
+    that clean deviation (the velocity itself without the prior), trained with Min-SNR weighting;
+    noise: it outputs the noise mixed into it."""
     def __init__(self, args):
         super().__init__()
         self.hidden_dim = args.hidden_dim
         self.pred_len = args.pred_len
         self.num_samples = args.num_prediction
         self.num_timesteps = getattr(args, 'diffusion_steps', 100)
+        # The timestep the reverse diffusion starts from (diffusion_start_of); training draws t below it
+        self.start_t = diffusion_start_of(args)
+        # What the network outputs (--decoder_target): the clean deviation, or the noise
+        self.target = getattr(args, 'decoder_target', 'deviation')
         
         self.schedule = DiffusionSchedule(
             num_timesteps=self.num_timesteps,
@@ -2171,8 +2200,8 @@ class TransformerDiffusionDecoder(nn.Module):
                         path_map=None, prior=None):
         """Forward pass of the denoising network with goal conditioning.
 
-        Noise prediction: predicts the noise (epsilon) added during diffusion,
-        while conditioned on goal position for goal-aware generation. With path_map
+        Predicts the clean deviation x0 or the noise added during diffusion
+        (--decoder_target), conditioned on the goal position for goal-aware generation. With path_map
         (--decoder_map; the context already holds the map tokens), each step also
         gets its position and point distances. With prior (--use_prior), the prior's
         per-step velocities (B, T, 2): noisy_traj is then the noisy deviation from the
@@ -2231,7 +2260,12 @@ class TransformerDiffusionDecoder(nn.Module):
         reads the noisy deviation plus the prior (near the path itself at low
         noise), and the goal penalty the recovered deviation plus the prior.
 
-        Returns (predicted_noise, noise, goal_penalty).
+        --decoder_target deviation: the network outputs the clean deviation x0 (the velocity
+        without the prior), and its loss is the squared error weighted by min(SNR_t,
+        MIN_SNR_GAMMA) (Min-SNR weighting, Hang et al. 2023); noise: it outputs the noise,
+        and its loss is the noise's squared error.
+
+        Returns (denoise_loss, goal_penalty).
         """
         device = agent_features.device
         batch_size = agent_features.shape[0]
@@ -2240,20 +2274,27 @@ class TransformerDiffusionDecoder(nn.Module):
         if path_map is not None:
             context, context_mask = self.map_context(context, context_mask, path_map)
 
-        t = torch.randint(0, self.num_timesteps, (batch_size,), device=device)
+        t = torch.randint(0, self.start_t, (batch_size,), device=device)
         noise = torch.randn_like(labels)
         x0 = labels if prior is None else labels - prior          # with the prior, the deviation
         noisy_traj = self.schedule.q_sample(x0, t, noise)
 
-        # Model predicts noise (epsilon)
-        predicted_noise = self.forward_denoise(
+        # The network's output: the clean deviation x0, or the noise (--decoder_target)
+        output = self.forward_denoise(
             noisy_traj if prior is None else noisy_traj + prior, t, agent_features, agent_types,
             goal_pos, context, context_mask, path_map=path_map, prior=prior
         )
+        if self.target == 'deviation':
+            predicted_x0 = output
+            alpha_bar = self.schedule.alphas_cumprod[t]
+            weight = (alpha_bar / (1.0 - alpha_bar)).clamp(max=MIN_SNR_GAMMA).view(-1, 1, 1)
+            denoise_loss = torch.mean(weight * (output.float() - x0.float()) ** 2)
+        else:
+            predicted_x0 = self.predict_x0_from_noise(noisy_traj, t, output)
+            denoise_loss = F.mse_loss(output, noise)
 
-        # Goal loss: recover x0 (velocities) from noise, convert to positions,
-        # penalize final position vs goal. Weighted by alpha_t for stability.
-        predicted_x0 = self.predict_x0_from_noise(noisy_traj, t, predicted_noise)
+        # Goal penalty: the recovered x0 (velocities) as positions, final position vs goal.
+        # Weighted by alpha_t for stability.
         if prior is not None:
             predicted_x0 = predicted_x0 + prior
         predicted_x0 = torch.clamp(predicted_x0, -10, 10)
@@ -2265,7 +2306,7 @@ class TransformerDiffusionDecoder(nn.Module):
         else:
             goal_penalty = torch.zeros((), device=device)
 
-        return predicted_noise, noise, goal_penalty
+        return denoise_loss, goal_penalty
 
     @torch.no_grad()
     def ddim_sample(self, agent_features, agent_ids, agent_types, goal_pos, input_dic,
@@ -2274,7 +2315,9 @@ class TransformerDiffusionDecoder(nn.Module):
         (goal_pos (batch, K, 2)), returned as per-step velocities (batch, K, pred_len, 2).
 
         ddim_steps of the num_timesteps steps, evenly spaced (HDGT_model checks
-        that they divide num_timesteps).
+        that they divide num_timesteps); with --diffusion_start only those below
+        it, starting from the forward process at the first of them with the
+        clean deviation taken as 0: the prior plus that step's noise level.
         collect_settle: stash how far each chain still moves over the last few
         sampling steps into self.last_settle, (batch, K, N_SETTLE). A chain that
         is still moving when sampling ends never converged, which is a free
@@ -2314,11 +2357,17 @@ class TransformerDiffusionDecoder(nn.Module):
             context_mask_exp = None
 
         step_size = self.num_timesteps // ddim_steps
-        timesteps = list(range(0, self.num_timesteps, step_size))
+        # the DDIM steps below --diffusion_start (all of them by default), the last first
+        timesteps = [t for t in range(0, self.num_timesteps, step_size) if t < self.start_t]
         timesteps = list(reversed(timesteps))
 
         # the chains' velocities, or with the prior their deviations from it
         x = torch.randn((batch_size * num_samples, self.pred_len, 2), device=device)
+        if self.start_t < self.num_timesteps:
+            # Started below the last step: the forward process at the first step with the clean
+            # deviation taken as 0, i.e. the prior plus that step's noise (without the prior, zero
+            # velocity plus it)
+            x = x * self.schedule.sqrt_one_minus_alphas_cumprod[timesteps[0]]
 
         settle_steps = []
         first_settle_i = len(timesteps) - self.N_SETTLE
@@ -2327,18 +2376,26 @@ class TransformerDiffusionDecoder(nn.Module):
             x_prev = x if (collect_settle and i >= first_settle_i) else None
             t = torch.full((batch_size * num_samples,), t_idx, device=device, dtype=torch.long)
 
-            # Model predicts noise (epsilon)
-            predicted_noise = self.forward_denoise(
+            # The network's output: the clean deviation x0, or the noise (--decoder_target)
+            output = self.forward_denoise(
                 x if prior_exp is None else x + prior_exp, t, agent_features_exp, agent_types_exp,
                 goal_pos_exp, context_exp, context_mask_exp, path_map=path_map_exp, prior=prior_exp
             )
 
-            # Recover x0 from noise prediction; the clamp bounds the velocities themselves
-            x_0_pred = self.predict_x0_from_noise(x, t, predicted_noise)
+            # x0, the clamp bounding the velocities themselves
+            if self.target == 'deviation':
+                x_0_pred = output
+            else:
+                predicted_noise = output
+                x_0_pred = self.predict_x0_from_noise(x, t, predicted_noise)
             if prior_exp is None:
                 x_0_pred = torch.clamp(x_0_pred, -10, 10)
             else:
                 x_0_pred = torch.clamp(x_0_pred + prior_exp, -10, 10) - prior_exp
+            if self.target == 'deviation' and i < len(timesteps) - 1:
+                # the noise the (clamped) x0 implies, for the DDIM step
+                predicted_noise = ((x - self.schedule.sqrt_alphas_cumprod[t_idx] * x_0_pred)
+                                   / self.schedule.sqrt_one_minus_alphas_cumprod[t_idx])
 
             if i < len(timesteps) - 1:
                 t_prev = timesteps[i + 1]
@@ -2646,7 +2703,8 @@ class HDGT_model(nn.Module):
                          every point's point distances (PathMapEncoder, point_map_features)
 
     Training losses:
-        diffusion  noise prediction + alpha_t-weighted goal penalty (the penalty only with goals)
+        diffusion  the deviation's Min-SNR-weighted error (or the noise's, --decoder_target noise)
+                   + alpha_t-weighted goal penalty (the penalty only with goals)
         refiner    best-of-K distance to the GT path
         goal       heatmap: cross-entropy against a Gaussian around the GT goal; mtp: K-head WTA
         ranker     orders the K chains by ADE to GT, once the goal curriculum is done; its inputs
@@ -2742,6 +2800,9 @@ class HDGT_model(nn.Module):
             (f"--prior_damping must be one of {PRIOR_DAMPINGS}", self.prior_damping in PRIOR_DAMPINGS),
             ("--ddim_steps must be in [1, --diffusion_steps] and divide --diffusion_steps",
              1 <= self.ddim_steps <= diffusion_steps and diffusion_steps % self.ddim_steps == 0),
+            ("--diffusion_start must be in [1, --diffusion_steps]", 1 <= diffusion_start_of(args) <= diffusion_steps),
+            (f"--decoder_target must be one of {DECODER_TARGETS}",
+             getattr(args, 'decoder_target', 'deviation') in DECODER_TARGETS),
             ("--ranker_models must be >= 1", int(getattr(args, 'ranker_models', 5)) >= 1),
             (f"--path_map_cells must be one of {PATH_MAP_CELLS}", self.path_map_cells in PATH_MAP_CELLS),
         ):
@@ -3093,11 +3154,11 @@ class HDGT_model(nn.Module):
                 prior_steps_k = self._prior(obs_trajectories, report_types, anchors_k)      # (N, K, T, 2)
 
             # ─────────────────────────────────────────────────────────────
-            # LOSS 1: Noise prediction + alpha_t-weighted goal penalty
+            # LOSS 1: denoising (deviation or noise, --decoder_target) + alpha_t-weighted goal penalty
             # ─────────────────────────────────────────────────────────────
             diffusion_loss = zero
             if self.use_diffusion:
-                predicted_noise, actual_noise, goal_penalty = self.diffusion_decoder.training_forward(
+                denoise_loss, goal_penalty = self.diffusion_decoder.training_forward(
                     target_agent_features,
                     target_agent_ids,
                     target_agent_types,
@@ -3109,7 +3170,7 @@ class HDGT_model(nn.Module):
                     path_map=path_map if self.decoder_map else None,
                     prior=prior_steps,
                 )
-                diffusion_loss = F.mse_loss(predicted_noise, actual_noise) + goal_penalty
+                diffusion_loss = denoise_loss + goal_penalty
 
             # ─────────────────────────────────────────────────────────────
             # LOSS 2: Multi-Step Refiner, on the K chains

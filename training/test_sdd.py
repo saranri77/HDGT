@@ -326,7 +326,7 @@ PICK_FLAGS = ("goal_pick", "goal_pick_iters", "goal_pick_alpha", "goal_pick_rese
 # Options added to hdgt_full after its first checkpoints, and their value in a checkpoint from
 # before them
 LATER_OPTIONS = {"decoder_map": False, "refiner_map": False, "path_map_cells": 64,
-                 "use_prior": False, "prior_damping": "speed"}
+                 "use_prior": False, "prior_damping": "speed", "decoder_target": "noise"}
 
 
 def flag_on(value):
@@ -338,10 +338,14 @@ def trained_settings(checkpoint):
     """Every setting a checkpoint was trained with: train.py saves its args in it. An option added
     after the first hdgt_full checkpoints is off in a checkpoint from before it (LATER_OPTIONS), and
     a checkpoint from before --use_prior sampled with 20 DDIM steps, whatever its --ddim_steps said
-    (the model did not read the flag then)"""
+    (the model did not read the flag then); one from before --diffusion_start or --decoder_target
+    started from pure noise and output the noise"""
     settings = dict(checkpoint["args"])
     if "use_prior" not in settings:
         settings["ddim_steps"] = 20
+    # A checkpoint from before --diffusion_start started from pure noise, at the last step
+    if settings.get("diffusion_start") is None:
+        settings["diffusion_start"] = int(settings.get("diffusion_steps", 100))
     for key, value in LATER_OPTIONS.items():
         settings.setdefault(key, value)
     return settings
@@ -362,6 +366,8 @@ def components_of(settings):
             "ranker_map": flag_on(a["ranker_map"]), "ranker_image": flag_on(a["ranker_image"]),
             "ranker_image_size": int(a["ranker_image_size"]), "ranker_image_px": float(a["ranker_image_px"]),
             "ranker_models": int(a["ranker_models"]), "ddim_steps": int(a["ddim_steps"]),
+            "diffusion_start": int(a["diffusion_start"]), "diffusion_steps": int(a.get("diffusion_steps", 100)),
+            "decoder_target": a["decoder_target"],
             "obs_len": int(a["obs_len"]), "pred_len": int(a["pred_len"]),
             "num_prediction": int(a["num_prediction"])}
 
@@ -393,11 +399,17 @@ def prior_desc_of(comp):
     return f"minimum jerk from the observed velocity to {to}, damping {comp['prior_damping']}; {use}"
 
 
-def diffusion_desc_of(comp, ddim_steps):
-    """The diffusion decoder, for the report; ddim_steps: the steps evaluated with"""
+def diffusion_desc_of(comp, ddim_steps, diffusion_start=None):
+    """The diffusion decoder, for the report; ddim_steps and diffusion_start: those evaluated with"""
     if comp["use_diffusion"]:
-        return f"ON, {ddim_steps} DDIM steps" + (
+        text = f"ON, {ddim_steps} DDIM steps" + (
             "" if ddim_steps == comp["ddim_steps"] else f" (set on the command line; trained with {comp['ddim_steps']})")
+        start = comp["diffusion_start"] if diffusion_start is None else int(diffusion_start)
+        text += (f"; starts at t={start} from the prior plus noise" if start < comp["diffusion_steps"]
+                 else "; starts from pure noise")
+        if start != comp["diffusion_start"]:
+            text += f" (start set on the command line; trained with t={comp['diffusion_start']})"
+        return text + f"; the network outputs the {comp['decoder_target']}"
     if comp["use_prior"]:
         return "OFF (the K chains start as the prior)"
     return "OFF (the K chains start as straight lines to the goals; constant velocity without goals)"
@@ -890,6 +902,8 @@ def main():
     # --checkpoint is evaluated (not the baseline), each with its own report name.
     # DDIM steps: the checkpoint's unless given
     parser.add_argument("--ddim_steps", type=int, default=None)
+    # The timestep the reverse diffusion starts from (--diffusion_start): the checkpoint's unless given
+    parser.add_argument("--diffusion_start", type=int, default=None)
     # Buses through the car weights: the checkpoint's setting by default; True on a checkpoint
     # trained without it tries that on the trained weights
     parser.add_argument("--bus_as_car", type=str, default=None)
@@ -957,6 +971,9 @@ def main():
     if args.ddim_steps is not None:
         overrides["ddim_steps"] = args.ddim_steps
     ddim_steps = int(overrides.get("ddim_steps", comp["ddim_steps"]))
+    if args.diffusion_start is not None:
+        overrides["diffusion_start"] = args.diffusion_start
+    diffusion_start = overrides.get("diffusion_start", comp["diffusion_start"])
     model = build_model(model_module, checkpoint, settings, device, overrides)
     floors = model.goal_class_floors().cpu()
     ranker_desc = ranker_desc_of(comp)
@@ -1087,7 +1104,7 @@ def main():
         f"K samples   : {args.num_prediction}",
         f"Prior       : {prior_desc_of(comp)}",
         f"Goal pred.  : {goal_desc}",
-        f"Diffusion   : {diffusion_desc_of(comp, ddim_steps)}",
+        f"Diffusion   : {diffusion_desc_of(comp, ddim_steps, diffusion_start)}",
         f"Refiner     : {'ON' if comp['use_refiner'] else 'OFF'}",
         f"Ranker      : {ranker_desc}",
         f"Map nodes   : {'ON (shapes in the encoder graph)' if comp['use_map_nodes'] else 'OFF'}",
@@ -1170,7 +1187,8 @@ def main():
     variant = (("" if args.bus_as_car == trained_bus_as_car else ("_bus_as_car" if args.bus_as_car else "_bus_own"))
                + ("_biker_mean" if args.biker_top1_mean else "")
                + (f"_pick_{pick_override.get('goal_pick', 'set')}" if pick_override else "")
-               + ("" if ddim_steps == comp["ddim_steps"] else f"_ddim{ddim_steps}"))
+               + ("" if ddim_steps == comp["ddim_steps"] else f"_ddim{ddim_steps}")
+               + ("" if diffusion_start == comp["diffusion_start"] else f"_start{diffusion_start}"))
     save_path = os.path.join(save_dir, f"{os.path.splitext(os.path.basename(args.checkpoint))[0]}"
                                        f"_{args.split}{variant}_report.txt")
     with open(save_path, "w") as f:
