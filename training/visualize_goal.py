@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--data_folder", type=str, default="../sdd/")
     parser.add_argument("--out_dir", type=str, default="visualizations")
     parser.add_argument("--split", type=str, default="val", choices=["val", "test"],
-                        help="'val' (default) = held-out validation videos. "
+                        help="'val' (default) = the TrajNet validation videos. "
                              "'test' = the final holdout; leave it alone while iterating.")
     parser.add_argument("--samples_per_scene", type=int, default=3)
     parser.add_argument("--max_agents_per_plot", type=int, default=8)

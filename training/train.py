@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from sdd_dataset import *
-from sdd_dataset import SCALE_FACTOR
+from sdd_dataset import SCALE_FACTOR, TRACK_FOLDER, split_videos
 import prior_study
 from torch.utils.tensorboard import SummaryWriter
 
@@ -61,6 +61,9 @@ def save_checkpoint(path, model, optimizer, scheduler, scaler, args, epoch, epoc
         # weights that were selected on the test set
         "select_split": "val" if flag_on(getattr(args, "use_val_split", True)) else "test",
         "val_videos": list(val_videos),
+        # The split of SDD it was trained on (sdd_dataset.TRACK_FOLDER): test_sdd.py warns about a
+        # checkpoint trained on another one, whose training videos may be these test videos
+        "track_split": TRACK_FOLDER,
     }
     checkpoint.update(extra or {})
     torch.save(checkpoint, path + ".tmp")
@@ -96,7 +99,7 @@ def restore_training_state(checkpoint, args, optimizer, scheduler, scaler, best_
     return start_epoch
 
 
-parser = argparse.ArgumentParser('hdgt_full training')
+parser = argparse.ArgumentParser('hdgt_full training (TrajNet split)')
 ##### Optimizer - Scheduler
 parser.add_argument('--lr', type=float, default=1e-4, help='learning rate')
 parser.add_argument('--weight_decay', type=float, default=1e-6, help='weight decay')
@@ -115,7 +118,7 @@ parser.add_argument('--decoder_target', type=str, default=None, choices=["deviat
 parser.add_argument('--ddim_steps', type=int, default=20, help='DDIM steps of the K chains, in training (the chains the refiner and the ranker learn from) and at inference, as many from the prior as from pure noise: from the last step they are evenly spaced over --diffusion_steps (and must divide it), from --diffusion_start they are spread evenly below it (at most --diffusion_start); with --prior_noise chain, the steps of a chain starting at --diffusion_start - 1, fewer in proportion for a chain starting lower, as many for one starting higher')
 
 #### The minimum-jerk prior (model.min_jerk_prior): each chain's path from the observed velocity to its goal
-parser.add_argument('--use_prior', type=str, default="True", help="the diffusion decoder denoises each chain's deviation from the minimum-jerk path to that chain's goal (in training the conditioning goal, which the goal curriculum moves from the true endpoint to the closest predicted goal), so the chains start at that path plus noise instead of pure noise; without the decoder (--use_diffusion False) these paths are the starting chains; without a goal predictor (no goal conditioning) the prior's goal is the true endpoint early in the goal curriculum and the observation's own endpoint (constant velocity) after it; False = pure noise (True/False)")
+parser.add_argument('--use_prior', type=str, default="False", help="the diffusion decoder denoises each chain's deviation from the minimum-jerk path to that chain's goal (in training the conditioning goal, which the goal curriculum moves from the true endpoint to the closest predicted goal), so the chains start at that path plus noise instead of pure noise; without the decoder (--use_diffusion False) these paths are the starting chains; without a goal predictor (no goal conditioning) the prior's goal is the true endpoint early in the goal curriculum and the observation's own endpoint (constant velocity) after it; False (the default here) = the decoder as before the prior: pure-noise start, noise output (True/False)")
 parser.add_argument('--prior_noise', type=str, default="chain", choices=["chain", "fixed"], help="with --use_prior, a goal predictor and the decoder: chain = each chain starts with noise --prior_noise_ratio times the prior's expected mistake for it, from a table by its agent's speed and the turn its goal asks for (fitted on the training split before training, prior_study.py); its DDIM steps: --ddim_steps for a chain starting at --diffusion_start - 1, fewer in proportion for one starting lower, --ddim_steps for one starting higher; training draws its t up to its own start. fixed = every chain starts at --diffusion_start with --ddim_steps steps (the version before). Without a goal predictor: fixed")
 parser.add_argument('--prior_noise_ratio', type=float, default=3.0, help="--prior_noise chain: each chain's start noise std as a multiple of the prior's expected mistake for it")
 parser.add_argument('--prior_damping', type=str, default="speed", choices=["speed", "type", "none"], help="how much the prior trusts the observed velocity, between the straight line to the goal (0) and the undamped minimum-jerk path (1): speed = by the agent's speed, type = by its agent type (both fitted on the training split before training, prior_study.py), none = undamped")
@@ -194,7 +197,7 @@ parser.add_argument('--ranker_models', type=int, default=5, help='rankers traine
 parser.add_argument('--bus_as_car', type=str, default="True", help="buses go through the car's weights wherever the model has a set per agent type (encoder, goal predictor, denoiser, ranker): the train split has 32 buses against 207 cars (True/False); the metrics keep them apart")
 
 #### Log
-parser.add_argument('--use_val_split', type=str, default="True", help='select checkpoints on the held-out VAL videos (True) instead of the test set (False, leaks)')
+parser.add_argument('--use_val_split', type=str, default="True", help='select checkpoints on the TrajNet validation videos (sdd/TrajNet/validation, True) instead of the test videos (False, leaks; the validation videos then join training)')
 parser.add_argument('--val_every_train_step', type=int, default=-1, help='validation frequency')
 parser.add_argument('--name', type=str, default="Hdgt_full", help='experiment name')
 
@@ -363,7 +366,7 @@ def main():
     global_seed = int(args.port)
     
     print("=" * 80)
-    print("HDGT FULL MODEL (hdgt_full): goal distribution + minimum-jerk prior + diffusion + refiner + RankNN ranker")
+    print("HDGT FULL MODEL (hdgt_full, TrajNet split of SDD): goal distribution + minimum-jerk prior + diffusion + refiner + RankNN ranker")
     print("=" * 80)
     print(f"GPU Count: {gpu_count}, Seed: {global_seed}")
     print(f"Coordinate Scale: {SCALE_FACTOR} (metrics in original pixels)")
@@ -923,18 +926,19 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                         )
                         model.train()
 
-                        # The three checkpoints (see save_checkpoint)
+                        # The three checkpoints (see save_checkpoint), with the videos they are selected on
+                        selection_videos = split_videos(args.data_folder, "val" if flag_on(args.use_val_split) else "test")
                         epoch_complete = batch_index == len(dataloader) - 1
                         for metric_name, fname in (("min_ade", "best_min_ade.pt"), ("min_fde", "best_min_fde.pt")):
                             if val_metrics[metric_name] < best_val_loss[metric_name]:
                                 best_val_loss[metric_name] = val_metrics[metric_name]
                                 save_checkpoint(os.path.join(snapshot_dir, fname), model, optimizer, scheduler, scaler, args,
-                                                epoch, epoch_complete, best_val_loss, val_metrics, metric_name, VAL_VIDEOS,
+                                                epoch, epoch_complete, best_val_loss, val_metrics, metric_name, selection_videos,
                                                 extra=goal_scale_extra(model))
                                 print(f"[save] {fname:<17} epoch {epoch}  {metric_name} = {val_metrics[metric_name]:.4f} px "
                                       f"(every val trajectory, {args.pred_len * 0.4:.1f}s)")
                         save_checkpoint(os.path.join(snapshot_dir, "last.pt"), model, optimizer, scheduler, scaler, args,
-                                        epoch, epoch_complete, best_val_loss, val_metrics, "last", VAL_VIDEOS,
+                                        epoch, epoch_complete, best_val_loss, val_metrics, "last", selection_videos,
                                         extra=goal_scale_extra(model))
 
             del data

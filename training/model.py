@@ -1,12 +1,12 @@
 """
-model.py  (hdgt_full, see HDGT_FULL_PLAN.md)
+model.py  (hdgt_full on the TrajNet split of SDD, see HDGT_FULL_PLAN.md)
 ========
 
 The full HDGT model, every component behind a flag (train.py's defaults in brackets):
 
   encoder         HDGT heterogeneous graph network; + the map's drawn shapes as graph nodes the
                   agents attend to in every layer (--use_map_nodes [True])
-  prior           (--use_prior [True]) the minimum-jerk path from each agent's observed velocity
+  prior           (--use_prior [False]) the minimum-jerk path from each agent's observed velocity
                   to a goal (min_jerk_prior, --prior_damping [speed]): the diffusion decoder
                   denoises each chain's deviation from the path to that chain's goal and starts
                   from it plus noise (the refiner starts from it without the decoder). Without a
@@ -2920,7 +2920,7 @@ class HDGT_model(nn.Module):
     Components:
         encoder          HDGT heterogeneous graph network; + the map's shapes as graph nodes
                          (--use_map_nodes [True])
-        prior            (--use_prior [True]) the minimum-jerk path from the observed velocity to
+        prior            (--use_prior [False]) the minimum-jerk path from the observed velocity to
                          each chain's goal (min_jerk_prior, damped by --prior_damping [speed]): the
                          decoder denoises the deviation from it, so its chains start at the prior
                          plus noise instead of pure noise; without the decoder it is every

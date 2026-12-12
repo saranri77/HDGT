@@ -11,9 +11,10 @@ Conventions
 - Each agent's features and labels are expressed in its OWN frame: the origin
   is its last observed position, the x axis its heading there.
 
-Track data
-- sdd/train/<video>.pickle (52 videos, 8 of them held out as validation) and
-  sdd/test/<video>.pickle (8 videos, the final holdout).
+Track data: the standard TrajNet split of SDD (TRACK_FOLDER, SPLIT_FOLDERS)
+- sdd/TrajNet/train/<video>.pickle (30 videos), sdd/TrajNet/validation/ (13
+  videos, checkpoint selection) and sdd/TrajNet/test/ (17 videos, the final
+  holdout). The same 60 videos as the shapes and the reference images.
 - Each is a pandas DataFrame with columns
   ['trackId', 'frame', 'label', 'x', 'y', 'sceneId', 'metaId', 'xmin', 'ymin', 'xmax', 'ymax'].
 - Sampled at 2.5 FPS (every 12th frame of 30 FPS = 0.4 s), 8 observed steps
@@ -42,6 +43,9 @@ Map elements (hand-annotated with draw_shapes.py):
   decoder's and the refiner's map inputs, the ranker's map features and
   test_sdd.py's MAP COMPLIANCE block.
 
+Shapes and reference images are not split: they stay in sdd/shapes and
+sdd/images (data_root_of), next to the TrajNet folder.
+
 Reference images (sdd/images/<scene>/reference_video<N>.jpg):
 - Read only for the ranker's image clue (model.py --ranker_image): each
   target's patch of its video's image, in its own frame, is cut when the
@@ -68,58 +72,38 @@ import dgl
 SCALE_FACTOR = 50.0
 
 # =============================================================================
-# TRAIN / VAL SPLIT
-# Model selection, dev-time reports and visualizations run on VAL. The test
-# folder is the final holdout and should be touched once, at the end.
-#
-# Split by whole VIDEO, never by window: windows span 228 frames and start at
-# every trajectory's first frame, so neighbouring windows share most of their
-# frames and agents. A per-window split would put near-copies in both sets.
-#
-# One video per scene, held out of ../sdd/train/. Chosen from agent-type counts
-# alone (never from model results), targeting ~10% of each type: 1549 val
-# samples (1947 target agents).
+# TRAIN / VAL / TEST SPLIT: the standard TrajNet split of SDD
+# The track pickles are in <data_folder>/TrajNet/{train,validation,test}; the
+# shapes and the reference images stay in <data_folder>/shapes and
+# <data_folder>/images. Model selection, dev-time reports and visualizations
+# run on the validation folder. The test folder is the final holdout and should
+# be touched once, at the end. The split is by whole video.
 # =============================================================================
-VAL_VIDEOS = (
-    "bookstore_video4",
-    "coupa_video1",
-    "deathCircle_video2",
-    "gates_video1",
-    "hyang_video1",
-    "little_video2",
-    "nexus_video9",
-    "quad_video0",
-)
-
-
-def split_train_val(train_files):
-    """Partition the train folder's pickles into (train, val) by VAL_VIDEOS."""
-    val_set = set(VAL_VIDEOS)
-    val = [f for f in train_files
-           if os.path.basename(f).replace(".pickle", "") in val_set]
-    train = [f for f in train_files
-             if os.path.basename(f).replace(".pickle", "") not in val_set]
-    missing = val_set - {os.path.basename(f).replace(".pickle", "") for f in val}
-    if missing:
-        raise FileNotFoundError(
-            f"VAL_VIDEOS not found in the train folder: {sorted(missing)}")
-    return train, val
+TRACK_FOLDER = "TrajNet"
+SPLIT_FOLDERS = {"train": "train", "val": "validation", "test": "test"}
 
 
 def resolve_split_files(data_folder, split):
-    """Pickle paths for 'train', 'val' or 'test'. One source of truth so the
-    train, test and visualization scripts cannot drift apart."""
-    if split not in ("train", "val", "test"):
+    """Pickle paths for 'train', 'val' or 'test': <data_folder>/TrajNet/<train,
+    validation or test>. One source of truth so the train, test and
+    visualization scripts cannot drift apart."""
+    if split not in SPLIT_FOLDERS:
         raise ValueError(f"split must be train/val/test, got {split!r}")
-    if split == "test":
-        d = os.path.join(data_folder, "test")
-        return sorted(os.path.join(d, f) for f in os.listdir(d)
-                      if f.endswith(".pickle"))
-    d = os.path.join(data_folder, "train")
-    all_train = sorted(os.path.join(d, f) for f in os.listdir(d)
-                       if f.endswith(".pickle"))
-    tr, va = split_train_val(all_train)
-    return tr if split == "train" else va
+    d = os.path.join(data_folder, TRACK_FOLDER, SPLIT_FOLDERS[split])
+    if not os.path.isdir(d):
+        raise FileNotFoundError(f"the {split} split's track pickles are read from {d}, which does not exist")
+    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".pickle"))
+
+
+def split_videos(data_folder, split):
+    """The video names of a split (resolve_split_files), e.g. for the checkpoint"""
+    return [os.path.basename(f).replace(".pickle", "") for f in resolve_split_files(data_folder, split)]
+
+
+def data_root_of(pkl_file):
+    """The data folder a track pickle belongs to: <root>/TrajNet/<split>/<video>.pickle
+    -> <root>, which holds shapes/ and images/"""
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(pkl_file))))
 
 
 # Agent type name mapping
@@ -627,11 +611,11 @@ class SDDDataset(Dataset):
             obs_len: Number of observation frames (default 8)
             pred_len: Number of prediction frames (default 12)
             shapes_folder: folder of per-video map pickles. Default: "shapes"
-                next to the folder holding each track pickle (../sdd/shapes).
+                in the data folder of each track pickle (data_root_of: sdd/shapes).
             rank_image: the ranker's image patch, {"size", "px"}
                 (rank_image_settings), cut for every target and kept in its
                 sample as "rank_image"; None (default) cuts none. Read from
-                "images" next to the folder holding each track pickle.
+                "images" in the data folder of each track pickle (sdd/images).
         """
         self.shapes_folder = shapes_folder
         self.rank_image = rank_image
@@ -674,8 +658,7 @@ class SDDDataset(Dataset):
             scene_id = os.path.basename(pkl_file).replace('.pickle', '')
             # The map is looked up by the track pickle's own video name, so a
             # video can only ever be paired with the shapes drawn on it.
-            shapes_folder = self.shapes_folder or os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(pkl_file))), "shapes")
+            shapes_folder = self.shapes_folder or os.path.join(data_root_of(pkl_file), "shapes")
             scene_map = load_scene_map(shapes_folder, scene_id, self.scale_factor)
             self.scene_maps[scene_id] = scene_map
             n_before = len(self.samples)
@@ -758,8 +741,10 @@ class SDDDataset(Dataset):
         "rank_image" (pred_num, 3, size, size) uint8"""
         from PIL import Image
         scene, number = scene_id.rsplit("_video", 1)
-        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(pkl_file))),
-                            "images", scene, f"reference_video{number}.jpg")
+        path = os.path.join(data_root_of(pkl_file), "images", scene, f"reference_video{number}.jpg")
+        misspelt = os.path.join(os.path.dirname(path), f"reference_vidoe{number}.jpg")
+        if not os.path.isfile(path) and os.path.isfile(misspelt):
+            path = misspelt     # sdd/images/coupa/reference_vidoe3.jpg is spelt so
         if not os.path.isfile(path):
             raise FileNotFoundError(f"the ranker reads each video's reference image, and {path} "
                                     f"is missing (sdd/images/<scene>/reference_video<N>.jpg)")
@@ -1025,23 +1010,22 @@ def obtain_dataset(gpu, gpu_count, seed_num, args, test_only=False):
 
     print(f"GPU {gpu}, Seed: {seed_num}", flush=True)
 
-    # Model selection runs on VAL (videos held out of the train folder), so the
-    # test folder stays an untouched final holdout. --use_val_split False
-    # selects on the test split instead, which leaks.
+    # Model selection runs on the TrajNet validation folder, so the test folder
+    # stays an untouched final holdout. --use_val_split False selects on the
+    # test split instead, which leaks; the validation videos then join training.
     use_val_split = getattr(args, "use_val_split", True) in (True, "True", "true", "1")
     eval_split = "val" if use_val_split else "test"
 
-    train_files = resolve_split_files(dataset_path, "train") if use_val_split \
-        else sorted(os.path.join(dataset_path, "train", f)
-                    for f in os.listdir(os.path.join(dataset_path, "train"))
-                    if f.endswith(".pickle"))
+    train_files = resolve_split_files(dataset_path, "train")
+    if not use_val_split:
+        train_files = sorted(train_files + resolve_split_files(dataset_path, "val"))
     eval_files = resolve_split_files(dataset_path, eval_split)
 
     print(f"\n{'='*80}")
     print(f"Found {len(train_files)} train files and "
           f"{len(eval_files)} {eval_split} files")
     if use_val_split:
-        print(f"Validation videos held out of training: {', '.join(VAL_VIDEOS)}")
+        print(f"Validation videos (TrajNet validation folder): {', '.join(split_videos(dataset_path, 'val'))}")
         print("Test folder is NOT touched during training.")
     else:
         print("!" * 80)

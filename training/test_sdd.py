@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Evaluation of an hdgt_full checkpoint.
+Evaluation of an hdgt_full checkpoint, on the TrajNet split of SDD (sdd/TrajNet).
 
 Loads a checkpoint, runs inference on the chosen split, and saves a full
 metrics report as <checkpoint>_<split>_report.txt next to the checkpoint.
 
-Defaults to the VAL split (the 8 VAL_VIDEOS held out of the train folder).
-The test folder is the final holdout: run it once, at the end, with --split test.
+Defaults to the VAL split (sdd/TrajNet/validation, 13 videos). The test split
+(sdd/TrajNet/test, 17 videos) is the final holdout: run it once, at the end, with
+--split test. A checkpoint trained on another split of SDD (hdgt_full's sdd/train) is
+flagged: its training videos include these.
 
 The model is rebuilt as trained, from the settings train.py saves in the checkpoint: its sizes, its
 components (prior, goal predictor, diffusion, refiner, ranker, map nodes, map for the paths), the
@@ -52,7 +54,7 @@ from functools import partial
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["DGLBACKEND"] = "pytorch"
 
-from sdd_dataset import (SDDDataset, SDD_collate_fn, SCALE_FACTOR, resolve_split_files,
+from sdd_dataset import (SDDDataset, SDD_collate_fn, SCALE_FACTOR, TRACK_FOLDER, resolve_split_files,
                          rank_image_settings)
 from sdd_dataset import BalancedBatchSampler
 
@@ -1210,7 +1212,7 @@ def main():
     parser.add_argument("--data_folder", type=str, default="../sdd/",
                         help="Root SDD folder (contains train/ and test/)")
     parser.add_argument("--split", type=str, default="val", choices=["val", "test"],
-                        help="'val' (default) = the held-out validation videos, safe to "
+                        help="'val' (default) = the TrajNet validation videos, safe to "
                              "run as often as you like. 'test' = the final holdout; "
                              "run it once, at the end.")
     parser.add_argument("--batch_size", type=int, default=64)
@@ -1291,6 +1293,11 @@ def main():
         print("WARNING: this checkpoint was selected on the TEST set. Test numbers "
               "from it are\n         optimistic. Retrain with --use_val_split True "
               "for a clean final result.")
+    trained_split = checkpoint.get("track_split", "sdd/train (hdgt_full)")
+    if trained_split != TRACK_FOLDER:
+        print(f"WARNING: this checkpoint was trained on another split of SDD ({trained_split}): its "
+              f"training videos\n         include {TRACK_FOLDER}'s validation and test videos, so these "
+              f"numbers are optimistic.")
 
     # The model as trained, with the evaluation overrides
     model_module = importlib.import_module(args.model_module)
@@ -1399,6 +1406,10 @@ def main():
             torch.cuda.empty_cache()
         print(f"\nBaseline   : {args.baseline_checkpoint}")
         base_checkpoint = torch.load(args.baseline_checkpoint, map_location="cpu")
+        if base_checkpoint.get("track_split") != TRACK_FOLDER:
+            print(f"WARNING: the baseline was trained on another split of SDD "
+                  f"({base_checkpoint.get('track_split', 'sdd/train (hdgt_full)')}): its training videos include "
+                  f"{TRACK_FOLDER}'s validation and test videos")
         base_epoch = base_checkpoint.get("epoch", "?")
         # Everything about it from itself
         base_settings = trained_settings(base_checkpoint)
@@ -1432,6 +1443,9 @@ def main():
         f"Selected on : {saved_metric} = {saved_val:.4f} px  "
         f"(on the {select_split.upper()} split)",
         f"Leakage     : {'NONE — selected on val, evaluated on ' + args.split.upper() if select_split == 'val' else 'YES — checkpoint was selected on TEST; these numbers are optimistic'}",
+        f"Split       : SDD {TRACK_FOLDER}" + ("" if trained_split == TRACK_FOLDER else
+                                              f" — WARNING: the checkpoint was trained on {trained_split}, "
+                                              f"whose videos include these; the numbers are optimistic"),
         f"Eval split  : {args.split}  ({len(test_files)} videos)",
         f"Eval samples: {len(test_dataset)}",
         f"Scale factor: {SCALE_FACTOR}  (metrics in original pixel coordinates)",
