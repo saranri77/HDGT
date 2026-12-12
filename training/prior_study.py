@@ -3,9 +3,9 @@
 prior_study.py -- how close the minimum-jerk prior (model.py, --use_prior) comes to the real
 future when its goal is the true endpoint, and the fit of its damping.
 
-train.py calls fit_prior_damping on the training split before training and writes the fitted
-values into the model (HDGT_model.prior_speed_damping, prior_type_damping): nothing to copy by
-hand. Run this script alone only for the full report.
+train.py calls fit_prior on the training split before training and writes the fitted values
+into the model (HDGT_model.prior_speed_damping, prior_type_damping, and with --prior_noise chain
+prior_noise_table): nothing to copy by hand. Run this script alone only for the full report.
 
 No training and no GPU. Every target agent's paths are built as the model builds them
 (model.prior_velocity, model.min_jerk_prior), to its TRUE endpoint, and compared with its true
@@ -33,6 +33,12 @@ over [0, 1] in steps of 0.05, keeping the lowest mean ADE:
 The rows "speed rule" and "type table" then use the fitted values; without --fit_damping, model.py's
 starting values (PRIOR_SPEED_DAMPING, PRIOR_TYPE_DAMPING).
 
+The report ends with the expected-mistake table of --prior_noise chain (fit_noise_table), with the
+speed rule's damping: the RMS of the deviation from the prior per coordinate, in scaled units, by
+speed |v0| and by the turn the true endpoint asks for (model.prior_noise_cells). A cell with fewer
+than NOISE_MIN_AGENTS agents takes its speed row's value, a row with fewer the value of all agents;
+the first row (nearly standing still: no heading) is one value for every turn.
+
 Usage:
     python prior_study.py --split train --fit_damping
     python prior_study.py --split val
@@ -58,6 +64,7 @@ import model as model_module
 AGENT_TYPES = ["PEDESTRIAN", "BIKER", "CAR", "BUS", "CART", "SKATER"]
 LAMBDAS = np.round(np.arange(0.0, 1.0 + 1e-9, 0.05), 2)
 MIN_AGENTS = 20          # fewest agents a type or a speed tenth needs for its own lambda
+NOISE_MIN_AGENTS = 30    # fewest agents a cell of the expected-mistake table needs for its own value
 PATHS = ["cv 3-step", "straight", "undamped", "speed rule", "type table"]
 
 
@@ -109,7 +116,11 @@ def fit_damping(ade_sweep, types, speed):
         centres.append(speed[sel].mean())
         best_lams.append(LAMBDAS[int(np.nanmean(ade_sweep[sel], axis=0).argmin())])
         lines.append(f"    {speed[sel].mean() * SCALE_FACTOR:>8.2f}: {best_lams[-1]:.2f}")
-    slope, intercept = np.polyfit(np.array(centres), np.array(best_lams), 1)
+    if len(centres) < 2:      # too few agents for a line: model.py's starting speed rule
+        slope, intercept = model_module.PRIOR_SPEED_DAMPING
+        lines.append(f"    fewer than 2 tenths with {MIN_AGENTS} agents: model.py's starting speed rule")
+    else:
+        slope, intercept = np.polyfit(np.array(centres), np.array(best_lams), 1)
     return np.array(table), (float(slope), float(intercept)), lines
 
 
@@ -166,19 +177,79 @@ def sweep_ade(data):
                data["gt"], data["mask"])
 
 
-def fit_prior_damping(dataset, pred_len, batch_size=64, num_worker=0):
-    """The damping fitted on a dataset (train.py: the training split, before training): returns
-    the speed rule (slope, intercept), the type table (6,) and the report lines"""
+def damping_of(data, mode, speed_rule, type_table):
+    """Each agent's lambda (N,) as model.prior_damping computes it for --prior_damping mode"""
+    if mode == "speed":
+        return np.clip(speed_rule[0] * data["speed"] + speed_rule[1], 0.0, 1.0)
+    if mode == "type":
+        return np.asarray(type_table, dtype=np.float64)[data["types"]]
+    return np.ones(len(data["types"]))
+
+
+def fit_noise_table(data, lam):
+    """The expected-mistake table of --prior_noise chain (see the module docstring), with each
+    agent's damping lam (N,): returns the table (rows, columns) and the report lines"""
+    dev = data["dev0"] - lam[:, None, None] * data["devq"]           # (N, T, 2)
+    mask = data["mask"] > 0
+    valid = mask.copy()
+    valid[:, 1:] &= mask[:, :-1]          # a step needs both its ends (the first starts at the observation)
+    sq = (dev ** 2).sum(-1) * valid      # (N, T)
+    turn = model_module.prior_turn(torch.as_tensor(data["cv3"][:, -1]), torch.as_tensor(data["gt"][:, -1]))
+    row, col = model_module.prior_noise_cells(torch.as_tensor(data["speed"]), turn.double())
+    row, col = row.numpy(), col.numpy()
+    rows, cols = len(model_module.PRIOR_NOISE_SPEED_EDGES) + 1, len(model_module.PRIOR_NOISE_TURN_EDGES) + 1
+
+    def rms(sel):
+        return float(np.sqrt(sq[sel].sum() / max(2 * valid[sel].sum(), 1)))
+
+    everyone = rms(np.ones(len(row), bool))
+    table, counts = np.zeros((rows, cols)), np.zeros((rows, cols), int)
+    for r in range(rows):
+        in_row = row == r
+        row_value = rms(in_row) if in_row.sum() >= NOISE_MIN_AGENTS else everyone
+        for c in range(cols):
+            cell = in_row & (col == c)
+            counts[r, c] = cell.sum()
+            # the first row (nearly standing still, no heading) is one value for every turn
+            table[r, c] = rms(cell) if (r > 0 and cell.sum() >= NOISE_MIN_AGENTS) else row_value
+    speed_edges = [0.0] + list(model_module.PRIOR_NOISE_SPEED_EDGES)
+    turn_edges = [0.0] + list(model_module.PRIOR_NOISE_TURN_EDGES)
+    lines = ["  sigma, scaled units per coordinate (agents); columns: the turn the goal asks for, degrees",
+             f"  {'|v0| px/step':<16}" + "".join(
+                 f"{f'{a:g}-{b:g}' if b is not None else f'>= {a:g}':>16}"
+                 for a, b in zip(turn_edges, turn_edges[1:] + [None]))]
+    for r in range(rows):
+        low = speed_edges[r] * SCALE_FACTOR
+        name = (f"< {speed_edges[1] * SCALE_FACTOR:g}" if r == 0 else
+                f"{low:g}-{speed_edges[r + 1] * SCALE_FACTOR:g}" if r + 1 < len(speed_edges) else f">= {low:g}")
+        lines.append(f"  {name:<16}" + "".join(f"{f'{table[r, c]:.4f} ({counts[r, c]})':>16}" for c in range(cols)))
+    lines.append(f"  all agents: {everyone:.4f}; a cell with fewer than {NOISE_MIN_AGENTS} agents takes its row's value")
+    return table, lines
+
+
+def fit_prior(dataset, pred_len, damping="speed", noise=False, batch_size=64, num_worker=0):
+    """The prior's fits on a dataset (train.py: the training split, before training), one pass over
+    it: the damping (unless damping is "none") and, with noise, the expected-mistake table with that
+    damping. Returns a dict: speed_rule (slope, intercept), type_table (6,), noise_table
+    (rows, columns) or None, lines (the report)"""
     data, n_dropped = collect_targets(dataset, pred_len, batch_size, num_worker)
-    ade_sweep = sweep_ade(data)
-    type_table, speed_rule, lines = fit_damping(ade_sweep, data["types"], data["speed"])
-    lam = np.clip(speed_rule[0] * data["speed"] + speed_rule[1], 0.0, 1.0)
-    straight = np.nanmean(ade_sweep[:, 0])
-    fitted = np.nanmean(ade(data["straight"] + lam[:, None, None] * data["q"], data["gt"], data["mask"]))
-    lines = [f"  {len(data['types'])} agents with a true endpoint ({n_dropped} without, left out)"] + lines + [
-        "", f"  ADE to the true endpoint, all agents: straight line {straight:.3f} px, speed rule {fitted:.3f} px "
-            f"({100 * (fitted - straight) / straight:+.1f}%)"]
-    return speed_rule, type_table, lines
+    lines = [f"  {len(data['types'])} agents with a true endpoint ({n_dropped} without, left out)"]
+    speed_rule = tuple(float(x) for x in model_module.PRIOR_SPEED_DAMPING)
+    type_table = np.array(model_module.PRIOR_TYPE_DAMPING, dtype=np.float64)
+    if damping != "none":
+        ade_sweep = sweep_ade(data)
+        type_table, speed_rule, fit_lines = fit_damping(ade_sweep, data["types"], data["speed"])
+        lam = np.clip(speed_rule[0] * data["speed"] + speed_rule[1], 0.0, 1.0)
+        straight = np.nanmean(ade_sweep[:, 0])
+        fitted = np.nanmean(ade(data["straight"] + lam[:, None, None] * data["q"], data["gt"], data["mask"]))
+        lines += ["Damping:"] + fit_lines + [
+            "", f"  ADE to the true endpoint, all agents: straight line {straight:.3f} px, speed rule {fitted:.3f} px "
+                f"({100 * (fitted - straight) / straight:+.1f}%)"]
+    noise_table = None
+    if noise:
+        noise_table, noise_lines = fit_noise_table(data, damping_of(data, damping, speed_rule, type_table))
+        lines += ["", f"Expected mistake (--prior_noise chain, damping {damping}):"] + noise_lines
+    return {"speed_rule": speed_rule, "type_table": type_table, "noise_table": noise_table, "lines": lines}
 
 
 def main():
@@ -263,6 +334,9 @@ def main():
         lines.append(f"  {name:<12}" + "".join(
             f"{np.sqrt(np.mean(value[sel] ** 2)):>10.4f}" if sel.any() else f"{'--':>10}" for _, sel in groups))
     lines += ["  no prior: the per-step velocity; the other rows: its deviation from that prior's", ""]
+    _, noise_lines = fit_noise_table(data, lam["speed rule"])
+    lines += ["EXPECTED MISTAKE BY SPEED AND TURN  (--prior_noise chain, speed rule; see the module docstring)",
+              dash] + noise_lines + [""]
     lines += ["ERROR AT EACH FUTURE STEP  (mean pixels over every agent)", dash,
               f"  {'path':<12}" + "".join(f"{i + 1:>6}" for i in range(T))]
     for name, path in paths.items():

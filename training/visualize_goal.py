@@ -9,7 +9,8 @@ observation / ground-truth / K predicted trajectories over
 ../sdd/images/<scene>/reference_video<N>.jpg.
 
 The model is rebuilt as trained, from the checkpoint's settings (test_sdd.build_model);
---ddim_steps changes its number of DDIM steps, --diffusion_start the timestep they start from.
+--ddim_steps changes its number of DDIM steps, --diffusion_start the timestep they start from (with
+--prior_noise chain: the start whose chains take --ddim_steps steps; lower starts fewer in proportion).
 
 Usage:
     python visualize_goal.py --checkpoint best_min_fde.pt
