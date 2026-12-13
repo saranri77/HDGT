@@ -110,14 +110,12 @@ parser.add_argument('--num_prediction', type=int, default=20, help='number of tr
 #### Diffusion Parameters
 parser.add_argument('--diffusion_steps', type=int, default=100, help='diffusion timesteps')
 parser.add_argument('--diffusion_layers', type=int, default=6, help='transformer layers')
-parser.add_argument('--diffusion_start', type=int, default=None, help="the timestep (of --diffusion_steps) the reverse diffusion starts from: the chains start at the prior plus that step's noise (std sqrt(1 - alpha_bar): 0.475 at 30 of 100, 0.333 at 20) and take --ddim_steps DDIM steps spread evenly below it; training draws t below it too. Default: 30 with --use_prior and a goal predictor (the prior replaces the pure-noise start); otherwise the last step: pure noise, around the prior with --use_prior (without goals only the noise spreads the K chains)")
 parser.add_argument('--decoder_target', type=str, default=None, choices=["deviation", "noise"], help="what the diffusion decoder's network outputs: deviation = the clean deviation from the prior (the velocity itself without the prior), trained with Min-SNR weighting; noise = the noise mixed into it. Default: deviation with --use_prior, noise without it (the decoder as it was before the prior)")
-parser.add_argument('--ddim_steps', type=int, default=20, help='DDIM steps of the K chains, in training (the chains the refiner and the ranker learn from) and at inference, as many from the prior as from pure noise: from the last step they are evenly spaced over --diffusion_steps (and must divide it), from --diffusion_start they are spread evenly below it (at most --diffusion_start); with --prior_noise chain, the steps of a chain starting at --diffusion_start - 1, fewer in proportion for a chain starting lower, as many for one starting higher')
+parser.add_argument('--ddim_steps', type=int, default=2, help='DDIM steps of the K chains, in training (the chains the refiner and the ranker learn from) and at inference. With the prior (and a goal predictor): the steps of a chain starting at t = 29 or higher, fewer in proportion for one starting lower, at least 1. From pure noise (no prior, or no goal predictor): evenly spaced over --diffusion_steps, which it must divide')
 
 #### The minimum-jerk prior (model.min_jerk_prior): each chain's path from the observed velocity to its goal
-parser.add_argument('--use_prior', type=str, default="True", help="the diffusion decoder denoises each chain's deviation from the minimum-jerk path to that chain's goal (in training the conditioning goal, which the goal curriculum moves from the true endpoint to the closest predicted goal), so the chains start at that path plus noise instead of pure noise; without the decoder (--use_diffusion False) these paths are the starting chains; without a goal predictor (no goal conditioning) the prior's goal is the true endpoint early in the goal curriculum and the observation's own endpoint (constant velocity) after it; False = pure noise (True/False)")
-parser.add_argument('--prior_noise', type=str, default="chain", choices=["chain", "fixed"], help="with --use_prior, a goal predictor and the decoder: chain = each chain starts with noise --prior_noise_ratio times the prior's expected mistake for it, from a table by its agent's speed and the turn its goal asks for (fitted on the training split before training, prior_study.py); its DDIM steps: --ddim_steps for a chain starting at --diffusion_start - 1, fewer in proportion for one starting lower, --ddim_steps for one starting higher; training draws its t up to its own start. fixed = every chain starts at --diffusion_start with --ddim_steps steps (the version before). Without a goal predictor: fixed")
-parser.add_argument('--prior_noise_ratio', type=float, default=3.0, help="--prior_noise chain: each chain's start noise std as a multiple of the prior's expected mistake for it")
+parser.add_argument('--use_prior', type=str, default="True", help="the diffusion decoder denoises each chain's deviation from the minimum-jerk path to that chain's goal (in training the conditioning goal, which the goal curriculum moves from the true endpoint to the closest predicted goal), so the chains start at that path plus noise instead of pure noise; without the decoder (--use_diffusion False) these paths are the starting chains; without a goal predictor (no goal conditioning) the prior's goal is the true endpoint early in the goal curriculum and the observation's own endpoint (constant velocity) after it, and the chains start from pure noise around it; False = a standard diffusion, as before the prior: pure-noise start, noise output (True/False)")
+parser.add_argument('--prior_noise_ratio', type=float, default=3.0, help="with the prior and a goal predictor: each chain's start noise std as a multiple of the prior's expected mistake for it, from a table by its agent's speed and the turn its goal asks for (fitted on the training split before training, prior_study.py); training draws its t up to its own start")
 parser.add_argument('--prior_damping', type=str, default="speed", choices=["speed", "type", "none"], help="how much the prior trusts the observed velocity, between the straight line to the goal (0) and the undamped minimum-jerk path (1): speed = by the agent's speed, type = by its agent type (both fitted on the training split before training, prior_study.py), none = undamped")
 
 #### Refiner Settings
@@ -389,15 +387,15 @@ def main():
     else:
         prior_desc = "OFF (the decoder starts from pure noise)" if flag_on(args.use_diffusion) else "OFF"
     if flag_on(args.use_diffusion):
-        start = importlib.import_module("model").diffusion_start_of(args)
-        if importlib.import_module("model").prior_noise_of(args) == "chain":
+        model_module = importlib.import_module("model")
+        if model_module.prior_noise_of(args) == "chain":
             diff_desc = (f"ON, each chain starts from the prior plus noise {args.prior_noise_ratio:g}x the prior's "
                          f"expected mistake for it (by its speed and the turn its goal asks for); "
-                         f"{args.ddim_steps} DDIM steps for a chain starting at t={start - 1} or higher, fewer in proportion for one starting lower")
+                         f"{args.ddim_steps} DDIM steps for a chain starting at t={model_module.PRIOR_STEP_REFERENCE - 1} "
+                         f"or higher, fewer in proportion for one starting lower")
         else:
-            diff_desc = (f"ON, {args.ddim_steps} DDIM steps; "
-                         + (f"starts at t={start} from the prior plus noise" if start < args.diffusion_steps
-                            else "starts from pure noise"))
+            diff_desc = (f"ON, {args.ddim_steps} DDIM steps from pure noise"
+                         + (" around the prior" if prior_on else ""))
         diff_desc += f"; the network outputs the {importlib.import_module('model').decoder_target_of(args)}"
     elif prior_on:
         diff_desc = "OFF (the K chains start as the prior's paths)"
@@ -494,8 +492,7 @@ def main_worker(gpu, gpu_count, global_seed, args):
     if args.ranker_image and model_module.RANK_PATCH_BEHIND != RANK_PATCH_BEHIND:
         raise RuntimeError("model.RANK_PATCH_BEHIND and sdd_dataset.RANK_PATCH_BEHIND differ")
 
-    # Saved resolved, so a checkpoint keeps the start it was trained with whatever the default becomes
-    args.diffusion_start = model_module.diffusion_start_of(args)
+    # Saved resolved, so a checkpoint keeps what it was trained with whatever the default becomes
     args.decoder_target = model_module.decoder_target_of(args)
     args.prior_noise = model_module.prior_noise_of(args)
     model = model_module.HDGT_model(input_dim=8, args=args)
@@ -531,15 +528,18 @@ def main_worker(gpu, gpu_count, global_seed, args):
         # Absent in checkpoints from before them: the noise as the output, from pure noise
         if saved.get("decoder_target", "noise") != args.decoder_target:
             differ["decoder_target"] = saved.get("decoder_target", "noise")
-        if int(saved.get("diffusion_start", saved.get("diffusion_steps", 100))) != args.diffusion_start:
-            differ["diffusion_start"] = int(saved.get("diffusion_start", saved.get("diffusion_steps", 100)))
+        if int(saved.get("ddim_steps", 20)) != args.ddim_steps:
+            differ["ddim_steps"] = int(saved.get("ddim_steps", 20))
         if flag_on(args.decoder_map) and int(saved.get("path_map_cells", args.path_map_cells)) != args.path_map_cells:
             differ["path_map_cells"] = saved["path_map_cells"]
         if args.use_prior and saved.get("prior_damping", "speed") != args.prior_damping:
             differ["prior_damping"] = saved.get("prior_damping", "speed")
-        # Absent in checkpoints from before it: every chain at the same start
-        if saved.get("prior_noise", "fixed") != args.prior_noise:
-            differ["prior_noise"] = saved.get("prior_noise", "fixed")
+        # A checkpoint whose prior started every chain at the same timestep (before per-chain starts)
+        # cannot be rebuilt: that version is gone
+        if (args.prior_noise == "chain" and flag_on(saved.get("use_prior", False))
+                and saved.get("prior_noise") != "chain"):
+            raise RuntimeError("the checkpoint's prior started every chain at the same timestep, a version this "
+                               "code no longer has: it cannot be resumed")
         if args.prior_noise == "chain" and float(saved.get("prior_noise_ratio", 3.0)) != args.prior_noise_ratio:
             differ["prior_noise_ratio"] = saved.get("prior_noise_ratio", 3.0)
         if differ:
@@ -550,7 +550,7 @@ def main_worker(gpu, gpu_count, global_seed, args):
         if "goal_class_scale" in checkpoint:
             model.goal_class_scale.load(checkpoint["goal_class_scale"], checkpoint.get("goal_class_count"))
 
-    # The prior's damping and, with --prior_noise chain, its expected-mistake table, fitted on the
+    # The prior's damping and, with per-chain starts, its expected-mistake table, fitted on the
     # training split before training (prior_study.fit_prior, CPU, about a minute) and written into
     # the model: they are in the state_dict, so every checkpoint carries the values it was trained
     # with, and a resumed run keeps its checkpoint's. With several GPUs only rank 0 fits:
