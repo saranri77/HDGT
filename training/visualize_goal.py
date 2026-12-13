@@ -9,8 +9,8 @@ observation / ground-truth / K predicted trajectories over
 ../sdd/images/<scene>/reference_video<N>.jpg.
 
 The model is rebuilt as trained, from the checkpoint's settings (test_sdd.build_model);
---ddim_steps changes its number of DDIM steps, --diffusion_start the timestep they start from (with
---prior_noise chain: the start whose chains take --ddim_steps steps; lower starts fewer in proportion).
+--ddim_steps changes its number of DDIM steps (with the prior: those of a chain starting at t = 29 or
+higher; lower starts fewer in proportion).
 
 Usage:
     python visualize_goal.py --checkpoint best_min_fde.pt
@@ -79,7 +79,6 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     # Everything about the model is read from the checkpoint; its DDIM steps unless given
     parser.add_argument("--ddim_steps", type=int, default=None)
-    parser.add_argument("--diffusion_start", type=int, default=None)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -98,7 +97,10 @@ def main():
     from test_sdd import build_model, components_of, trained_settings
     settings = trained_settings(checkpoint)
     comp = components_of(settings)
-    overrides = {key: getattr(args, key) for key in ("ddim_steps", "diffusion_start") if getattr(args, key) is not None}
+    if comp["prior_noise"] == "same start":
+        sys.exit("ERROR: this checkpoint's prior started every chain at the same timestep, a version this code no "
+                 "longer has")
+    overrides = {"ddim_steps": args.ddim_steps} if args.ddim_steps is not None else {}
     model = build_model(model_module, checkpoint, settings, device, overrides)
     args.obs_len, args.pred_len, num_prediction = comp["obs_len"], comp["pred_len"], comp["num_prediction"]
     args.use_map_nodes = comp["use_map_nodes"]

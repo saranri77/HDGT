@@ -4,7 +4,7 @@ prior_study.py -- how close the minimum-jerk prior (model.py, --use_prior) comes
 future when its goal is the true endpoint, and the fit of its damping.
 
 train.py calls fit_prior on the training split before training and writes the fitted values
-into the model (HDGT_model.prior_speed_damping, prior_type_damping, and with --prior_noise chain
+into the model (HDGT_model.prior_speed_damping, prior_type_damping, and with a goal predictor
 prior_noise_table): nothing to copy by hand. Run this script alone only for the full report.
 
 No training and no GPU. Every target agent's paths are built as the model builds them
@@ -33,7 +33,7 @@ over [0, 1] in steps of 0.05, keeping the lowest mean ADE:
 The rows "speed rule" and "type table" then use the fitted values; without --fit_damping, model.py's
 starting values (PRIOR_SPEED_DAMPING, PRIOR_TYPE_DAMPING).
 
-The report ends with the expected-mistake table of --prior_noise chain (fit_noise_table), with the
+The report ends with the expected-mistake table of the per-chain starts (fit_noise_table), with the
 speed rule's damping: the RMS of the deviation from the prior per coordinate, in scaled units, by
 speed |v0| and by the turn the true endpoint asks for (model.prior_noise_cells). A cell with fewer
 than NOISE_MIN_AGENTS agents takes its speed row's value, a row with fewer the value of all agents;
@@ -187,7 +187,7 @@ def damping_of(data, mode, speed_rule, type_table):
 
 
 def fit_noise_table(data, lam):
-    """The expected-mistake table of --prior_noise chain (see the module docstring), with each
+    """The expected-mistake table of the per-chain starts (see the module docstring), with each
     agent's damping lam (N,): returns the table (rows, columns) and the report lines"""
     dev = data["dev0"] - lam[:, None, None] * data["devq"]           # (N, T, 2)
     mask = data["mask"] > 0
@@ -248,7 +248,7 @@ def fit_prior(dataset, pred_len, damping="speed", noise=False, batch_size=64, nu
     noise_table = None
     if noise:
         noise_table, noise_lines = fit_noise_table(data, damping_of(data, damping, speed_rule, type_table))
-        lines += ["", f"Expected mistake (--prior_noise chain, damping {damping}):"] + noise_lines
+        lines += ["", f"Expected mistake (per-chain starts, damping {damping}):"] + noise_lines
     return {"speed_rule": speed_rule, "type_table": type_table, "noise_table": noise_table, "lines": lines}
 
 
@@ -335,7 +335,7 @@ def main():
             f"{np.sqrt(np.mean(value[sel] ** 2)):>10.4f}" if sel.any() else f"{'--':>10}" for _, sel in groups))
     lines += ["  no prior: the per-step velocity; the other rows: its deviation from that prior's", ""]
     _, noise_lines = fit_noise_table(data, lam["speed rule"])
-    lines += ["EXPECTED MISTAKE BY SPEED AND TURN  (--prior_noise chain, speed rule; see the module docstring)",
+    lines += ["EXPECTED MISTAKE BY SPEED AND TURN  (per-chain starts, speed rule; see the module docstring)",
               dash] + noise_lines + [""]
     lines += ["ERROR AT EACH FUTURE STEP  (mean pixels over every agent)", dash,
               f"  {'path':<12}" + "".join(f"{i + 1:>6}" for i in range(T))]
