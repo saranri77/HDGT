@@ -10,16 +10,16 @@ Defaults to the VAL split (sdd/TrajNet/validation, 13 videos). The test split
 --split test. A checkpoint trained on another split of SDD (hdgt_full's sdd/train) is
 flagged: its training videos include these.
 
-The model is rebuilt as trained, from the settings train.py saves in the checkpoint: its sizes, its
+Evaluation defaults to 2 DDIM steps. The number of predictions per agent comes from the checkpoint.
+The model is rebuilt from the settings train.py saves in the checkpoint: its sizes, its
 components (prior, goal predictor, diffusion, refiner, ranker, map nodes, map for the paths), the
 goal distribution's and the ranker's settings and the bus setting. Options added after the first
 hdgt_full checkpoints are off in checkpoints from before them. ADE/FDE are the ranker's first chain
 (without a ranker: the most likely goal's chain), minADE/minFDE the best of the K. The report adds
 RANKER RESULTS (with a ranker), MAP COMPLIANCE (paths entering shapes their agent may not enter),
 PRIOR AND EFFICIENCY (each chain's start and DDIM steps, how far the start is from the truth, the
-decoder's own chains before the refiner, the inference time, and minADE/minFDE and inference time with
-fewer DDIM steps, --speed_steps: the fewest steps within 1% of the model's own result and, with a
-baseline, the fewest at which the checkpoint matches the baseline and how much faster it is there),
+decoder's own chains before the refiner, and the inference time). Pass --speed_steps to also compare
+minADE, minFDE and inference time at other DDIM step counts. The report also adds
 GOAL HEAD (the K goals in slot order: usage, collapse, very-off goals) and GOAL DISTRIBUTION (goal
 distribution only: how much probability the true goal gets, peaks, spread, best-of-k by rank,
 misses, tails).
@@ -412,14 +412,15 @@ def diffusion_desc_of(comp, ddim_steps, step_reference=30):
     """The diffusion decoder, for the report; ddim_steps: those evaluated with; step_reference:
     model.PRIOR_STEP_REFERENCE"""
     if comp["use_diffusion"]:
-        text = f"ON, {ddim_steps} DDIM steps" + (
-            "" if ddim_steps == comp["ddim_steps"] else f" (set on the command line; trained with {comp['ddim_steps']})")
+        text = f"ON, {ddim_steps} DDIM steps"
         if comp["prior_noise"] == "chain":
             text += (f" for a chain starting at t={step_reference - 1} or higher, fewer in proportion for one starting "
                      f"lower; each chain starts from the prior plus noise {comp['prior_noise_ratio']:g}x the prior's "
                      f"expected mistake for it (by its speed and the turn its goal asks for)")
         else:
             text += "; starts from pure noise" + (" around the prior" if comp["use_prior"] else "")
+        if ddim_steps != comp["ddim_steps"]:
+            text += f" (checkpoint step setting: {comp['ddim_steps']})"
         return text + f"; the network outputs the {comp['decoder_target']}"
     if comp["use_prior"]:
         return "OFF (the K chains start as the prior)"
@@ -476,7 +477,7 @@ def goal_scale(model, model_module, agent_types, pred_len):
     return s.cpu().numpy()
 
 
-SPEED_STEPS = "1,2,5,10,20"   # --speed_steps: the DDIM step counts tried beside the evaluated one
+DEFAULT_DDIM_STEPS = 2
 SPEED_WITHIN = 0.01        # PRIOR AND EFFICIENCY: "within 1% of its own minFDE at the evaluated steps"
 
 
@@ -517,10 +518,10 @@ def speed_pass(model, loader, args, device, steps):
 
         def timed_sample(*inputs, **options):
             sync()
-            started = time.time()
+            started = time.perf_counter()
             out = sample(*inputs, **options)
             sync()
-            timing["decoder"] += time.time() - started
+            timing["decoder"] += time.perf_counter() - started
             return out
         decoder.ddim_sample = timed_sample
     errors = {"min_ade": [], "min_fde": [], "diff_min_ade": [], "diff_min_fde": []}
@@ -535,10 +536,10 @@ def speed_pass(model, loader, args, device, steps):
                 for key in data["cuda_tensor_lis"]:
                     data[key] = data[key].to(device, non_blocking=True)
                 sync()
-                started = time.time()
+                started = time.perf_counter()
                 trajectories, _, _ = model(data)
                 sync()
-                timing["model"] += time.time() - started
+                timing["model"] += time.perf_counter() - started
                 n_traj += trajectories.shape[0]
                 if getattr(decoder, "last_chain_steps", None) is not None:
                     chain_steps.append(decoder.last_chain_steps.reshape(-1).cpu().numpy())
@@ -564,28 +565,38 @@ def speed_pass(model, loader, args, device, steps):
     return result
 
 
+def inference_time_text(result):
+    if result["n_traj"] == 0:
+        return "n/a (no trajectories)"
+    seconds = result["model_seconds"]
+    return f"{seconds:.3f}s model forward time ({1000 * seconds / result['n_traj']:.3f} ms per trajectory)"
+
+
 def speed_sweep(models, loader, args, device, extra_steps):
     """speed_pass of each (name, model) at its evaluated DDIM step count and at extra_steps (those
     its decoder can run; a model without a decoder: one pass). The models alternate at each step
     count, first one first and then the other first, so a change in the GPU's load from other jobs
     falls on both alike. Returns, per model, {steps: speed_pass result}"""
     has_decoder = [getattr(model, "diffusion_decoder", None) is not None for _, model in models]
-    counts = sorted(set(extra_steps) | {model.ddim_steps for (_, model), dec in zip(models, has_decoder) if dec})
+    extra_steps = set(extra_steps)
+    counts = sorted(extra_steps | {model.ddim_steps for (_, model), dec in zip(models, has_decoder) if dec})
     results = [{} for _ in models]
-    print(f"\nInference time and accuracy at {', '.join(map(str, counts))} DDIM steps ...")
+    print("\nMeasuring inference time over the split ...")
     for i, steps in enumerate(counts or [None]):
         order = list(range(len(models)))
         for j in (order if i % 2 == 0 else order[::-1]):
             name, model = models[j]
-            if has_decoder[j] and steps is not None and ddim_steps_ok(model, steps):
+            if has_decoder[j]:
+                if steps != model.ddim_steps and (steps not in extra_steps or not ddim_steps_ok(model, steps)):
+                    continue
                 key = steps
-            elif not has_decoder[j] and not results[j]:
+            elif not results[j]:
                 key = None
             else:
                 continue
-            started = time.time()
-            results[j][key] = speed_pass(model, loader, args, device, key)
-            print(f"  {name}: {'no decoder' if key is None else f'{key} DDIM steps'}  ({time.time() - started:.1f}s)")
+            result = results[j][key] = speed_pass(model, loader, args, device, key)
+            step_label = "diffusion off" if key is None else f"DDIM step setting {key}"
+            print(f"  {name}, {step_label}: {inference_time_text(result)}")
     return results
 
 
@@ -601,9 +612,8 @@ def prior_efficiency_block(runs, agent_type_lis, n_bootstrap, seed):
              "              or without a prior the mean of pure noise (no motion)",
              "  diffusion : the decoder's chains before the refiner;  moved: how far the diffusion moved each",
              "              chain from its start (mean over its steps and the K chains)",
-             "  inference : wall clock of a pass over the split, CUDA-synchronised, data loading excluded, per",
-             "              trajectory: the decoder alone and the whole model. The models alternate at each",
-             "              step count, so other jobs' load on the GPU falls on both alike", ""]
+             "  inference : Forward time for the decoder and the whole model, synchronized on CUDA.",
+             "              Excludes data loading, input transfers and metric calculation.", ""]
 
     def num(value, fmt="{:.3f}"):
         return "--" if value is None or (isinstance(value, float) and np.isnan(value)) else fmt.format(value)
@@ -645,6 +655,7 @@ def prior_efficiency_block(runs, agent_type_lis, n_bootstrap, seed):
     # Each model's own pass at its evaluated step count (no decoder: its single pass)
     own = [speed.get(e["ddim_steps"] if e["decoder"] else None) for e, (_, _, speed) in zip(eff, runs)]
     stats = [chain_stats(run, e) for (_, run, _), e in zip(runs, eff)]
+    rows.append(("Diffusion  DDIM step setting", [num(e["ddim_steps"], "{}") for e in eff]))
     rows.append(("Diffusion  each chain's start", [stat[0] for stat in stats]))
     rows.append(("           first step t, median [range]", [stat[1] for stat in stats]))
     rows.append(("           DDIM steps per chain (mean)", [stat[2] for stat in stats]))
@@ -664,13 +675,11 @@ def prior_efficiency_block(runs, agent_type_lis, n_bootstrap, seed):
     lines.append(" " * width + "".join(f"{name:>22}" for name, _, _ in runs))
     lines += [f"  {label:<{width - 2}}" + "".join(f"{value:>22}" for value in values) for label, values in rows]
 
-    # Fewer DDIM steps: the same weights and noise
-    lines += ["", "  Fewer DDIM steps at inference (the same weights and noise): minADE / minFDE, the best of",
-              "  the K chains, final and the diffusion's own before the refiner, px; time per trajectory, ms.",
-              "  ADE/FDE (the ranker's pick) are left out: the ranker reads the decoder's last steps"]
-    for (name, run, speed), e in zip(runs, eff):
-        if not e["decoder"]:
-            continue
+    sweep_runs = [(name, speed, e, own_r) for (name, _, speed), e, own_r in zip(runs, eff, own) if len(speed) > 1]
+    if sweep_runs:
+        lines += ["", "  DDIM step sweep with the same weights and noise. minADE and minFDE are in pixels.",
+                  "  Decoder and whole-model time are in milliseconds per trajectory."]
+    for name, speed, e, _ in sweep_runs:
         where = (f"each chain its own start, steps set for a chain starting at t={e['step_reference'] - 1}"
                  if e["prior_noise"] == "chain" else "from pure noise")
         lines += ["", f"    {name} ({where}; {e['ddim_steps']} steps in the rest of this report)",
@@ -682,12 +691,10 @@ def prior_efficiency_block(runs, agent_type_lis, n_bootstrap, seed):
                          f"{num(r['min_fde']):>10}{num(r['diff_min_ade']):>14}"
                          f"{num(r['diff_min_fde']):>14}{num(ms(r, 'decoder_seconds')):>10}"
                          f"{num(ms(r, 'model_seconds')):>10}")
-    with_decoder = [(name, speed, own_r) for (name, _, speed), e, own_r in zip(runs, eff, own)
-                    if e["decoder"] and own_r is not None]
-    if with_decoder:
+    if sweep_runs:
         lines += ["", f"  Fewest steps with a final minFDE at most {100 * SPEED_WITHIN:.0f}% above the model's own "
                       f"in the table above:"]
-        for name, speed, own_r in with_decoder:
+        for name, speed, _, own_r in sweep_runs:
             fit = [s for s in sorted(speed) if speed[s]["min_fde"] <= own_r["min_fde"] * (1 + SPEED_WITHIN)]
             if not fit:
                 lines.append(f"    {name:<12}--")
@@ -696,8 +703,8 @@ def prior_efficiency_block(runs, agent_type_lis, n_bootstrap, seed):
             lines.append(f"    {name:<12}{steps_label(r)}: decoder {num(ms(r, 'decoder_seconds'))} ms, whole model "
                          f"{num(ms(r, 'model_seconds'))} ms per trajectory (at {steps_text(own_r['steps'])}: "
                          f"{num(ms(own_r, 'decoder_seconds'))}, {num(ms(own_r, 'model_seconds'))})")
-    if len(with_decoder) == 2:
-        (_, speed, _), (_, _, base_r) = with_decoder
+    if len(runs) == 2 and len(runs[0][2]) > 1 and eff[1]["decoder"]:
+        speed, base_r = runs[0][2], own[1]
         target = base_r["min_fde"]
         fit = [s for s in sorted(speed) if speed[s]["min_fde"] <= target]
         lines.append(f"  Fewest steps at which the checkpoint's final minFDE is at most the baseline's at "
@@ -785,8 +792,8 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
     # the refiner (the inference time comes from speed_pass)
     denoise_rows = []
 
-    print(f"\nRunning inference ...")
-    t0 = time.time()
+    print("\nRunning evaluation ...")
+    t0 = time.perf_counter()
 
     with torch.no_grad():
         for batch_idx, data in enumerate(loader):
@@ -908,11 +915,11 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
                         recorder[f"{at}_{ln}_min_fde"].update(res[1], cnt[1])
 
             if (batch_idx + 1) % 20 == 0:
-                elapsed = time.time() - t0
+                elapsed = time.perf_counter() - t0
                 print(f"  [{batch_idx + 1}/{len(loader)}]  {elapsed:.1f}s")
 
-    elapsed_total = time.time() - t0
-    print(f"Inference done in {elapsed_total:.1f}s")
+    elapsed_total = time.perf_counter() - t0
+    print(f"Evaluation and scoring done in {elapsed_total:.1f}s")
     decoder = getattr(model, "diffusion_decoder", None)
     efficiency = {
         "decoder": decoder is not None,
@@ -1219,8 +1226,8 @@ def main():
                              "train.py copied into an older run's log folder, must take the same settings")
     # Everything about the model is read from the checkpoint. The options below change how
     # --checkpoint is evaluated (not the baseline), each with its own report name.
-    # DDIM steps: the checkpoint's unless given
-    parser.add_argument("--ddim_steps", type=int, default=None)
+    parser.add_argument("--ddim_steps", type=int, default=DEFAULT_DDIM_STEPS,
+                        help="DDIM sampling step setting for evaluation (default: %(default)s)")
     # Buses through the car weights: the checkpoint's setting by default; True on a checkpoint
     # trained without it tries that on the trained weights
     parser.add_argument("--bus_as_car", type=str, default=None)
@@ -1236,15 +1243,14 @@ def main():
     parser.add_argument("--goal_pick_floor", type=float, default=None)
     parser.add_argument("--baseline_checkpoint", type=str, default=None,
                         help="another hdgt_full checkpoint (e.g. an ablation), evaluated on the same trajectories "
-                             "with the same noise and compared with --checkpoint (CHECKPOINT vs BASELINE). "
-                             "Everything about it is read from it")
+                             "with the same noise and compared with --checkpoint (CHECKPOINT vs BASELINE)")
     parser.add_argument("--baseline_ddim_steps", type=int, default=None,
-                        help="the baseline's DDIM steps (evaluation only; default: its own)")
+                        help=f"DDIM sampling step setting for the baseline (default: {DEFAULT_DDIM_STEPS})")
     parser.add_argument("--n_bootstrap", type=int, default=1000,
                         help="paired bootstrap resamples behind the comparison's 95%% intervals")
-    parser.add_argument("--speed_steps", type=str, default=SPEED_STEPS,
-                        help="PRIOR AND EFFICIENCY: the DDIM step counts each model is also timed and scored at, "
-                             "beside its own (comma-separated; none = its own only). A pass over the split each")
+    parser.add_argument("--speed_steps", type=str, default="none",
+                        help="additional DDIM settings to benchmark (comma-separated, e.g. 1,5). "
+                             "Defaults to timing each model at its evaluation setting only")
 
     args = parser.parse_args()
     if args.baseline_ddim_steps is not None and args.baseline_checkpoint is None:
@@ -1301,10 +1307,8 @@ def main():
     settings = trained_settings(checkpoint)
     comp = components_of(settings)
     pick_override = {key: getattr(args, key) for key in PICK_FLAGS if getattr(args, key) is not None}
-    overrides = dict(pick_override)
-    if args.ddim_steps is not None:
-        overrides["ddim_steps"] = args.ddim_steps
-    ddim_steps = int(overrides.get("ddim_steps", comp["ddim_steps"]))
+    ddim_steps = args.ddim_steps
+    overrides = {**pick_override, "ddim_steps": ddim_steps}
     if comp["prior_noise"] == "same start":
         print("ERROR: this checkpoint's prior started every chain at the same timestep, a version this code no "
               "longer has; evaluate it with the code it was trained with")
@@ -1345,10 +1349,11 @@ def main():
         sys.exit(1)
     args.biker_top1_mean = flag_on(args.biker_top1_mean)
     on = lambda v: "ON" if v else "OFF"
+    step_label = f", DDIM step setting={ddim_steps}" if comp["use_diffusion"] else ""
     print(f"Model loaded — prior={on(comp['use_prior'])}, goal predictor={comp['goal_predictor'] or 'OFF'}, "
-          f"diffusion={on(comp['use_diffusion'])}, refiner={on(comp['use_refiner'])}, ranker={ranker_desc}, "
+          f"diffusion={on(comp['use_diffusion'])}{step_label}, refiner={on(comp['use_refiner'])}, ranker={ranker_desc}, "
           f"map nodes={on(comp['use_map_nodes'])}, map for the paths: {path_map_desc_of(comp)}, "
-          f"K={args.num_prediction}")
+          f"K={args.num_prediction} predictions per agent")
 
     # The goal predictor it was trained with
     goal_desc = goal_settings(settings, pick_override)
@@ -1416,19 +1421,17 @@ def main():
         # Everything about it from itself
         base_settings = trained_settings(base_checkpoint)
         base_goal_desc = goal_settings(base_settings)
-        base_overrides = None if args.baseline_ddim_steps is None else {"ddim_steps": args.baseline_ddim_steps}
-        base_model = build_model(model_module, base_checkpoint, base_settings, device, base_overrides)
-        base_steps_desc = ("" if args.baseline_ddim_steps is None else
-                           f"; {args.baseline_ddim_steps} DDIM steps (set on the command line; trained with "
-                           f"{base_comp['ddim_steps']})")
+        base_steps = DEFAULT_DDIM_STEPS if args.baseline_ddim_steps is None else args.baseline_ddim_steps
+        base_model = build_model(model_module, base_checkpoint, base_settings, device, {"ddim_steps": base_steps})
+        base_steps_desc = f", DDIM step setting={base_steps}" if base_comp["use_diffusion"] else ""
         base_ranker_desc = ranker_desc_of(base_comp)
         del base_checkpoint
-        print(f"Baseline loaded — prior={on(base_comp['use_prior'])}, ranker={base_ranker_desc}; "
+        print(f"Baseline loaded — prior={on(base_comp['use_prior'])}, ranker={base_ranker_desc}{base_steps_desc}; "
               f"goal predictor: {base_goal_desc}")
         base = evaluate(base_model, model_module, test_loader, args, device, agent_type_lis, length_lis,
                         metric_type_lis)
 
-    # Inference time, and accuracy with fewer DDIM steps: both models, alternating (PRIOR AND EFFICIENCY)
+    # Time each model at its evaluation setting. Additional settings are opt-in.
     models = [("checkpoint", model)] + ([("baseline", base_model)] if base_model is not None else [])
     speed = speed_sweep(models, test_loader, args, device, extra_steps)
     runs = [("checkpoint", new, speed[0])] + ([("baseline", base, speed[1])] if base is not None else [])
@@ -1455,7 +1458,7 @@ def main():
         f"Eval split  : {args.split}  ({len(test_files)} videos)",
         f"Eval samples: {len(test_dataset)}",
         f"Scale factor: {SCALE_FACTOR}  (metrics in original pixel coordinates)",
-        f"K samples   : {args.num_prediction}",
+        f"K predictions: {args.num_prediction} per agent",
         f"Prior       : {prior_desc_of(comp)}",
         f"Goal pred.  : {goal_desc}",
         f"Diffusion   : {diffusion_desc_of(comp, ddim_steps, getattr(model_module, 'PRIOR_STEP_REFERENCE', 30))}",
@@ -1475,8 +1478,10 @@ def main():
         lines += ["Top-1       : bikers: the first chain averaged with its 2 nearest",
                   "              (ADE/FDE and map top-1; the ranker table keeps its first chain)"]
     lines += [
-        f"Random seed : {args.seed}",
-        f"Eval time   : {new['elapsed']:.1f}s",
+        f"Random seed : {args.seed}  (evaluation noise)",
+        f"Train seed  : {settings.get('seed', 'not recorded (trained before --seed)')}",
+        f"Eval time   : {new['elapsed']:.1f}s including data loading and metrics",
+        f"Inference   : {inference_time_text(speed[0][new['efficiency']['ddim_steps']])}",
         sep,
     ]
 
@@ -1551,7 +1556,7 @@ def main():
         run = (os.path.basename(os.path.dirname(os.path.dirname(base_path)))
                if os.path.basename(os.path.dirname(base_path)) == "snapshot"
                else os.path.splitext(os.path.basename(base_path))[0])
-        variant += f"_vs_{run}" + ("" if args.baseline_ddim_steps is None else f"_ddim{args.baseline_ddim_steps}")
+        variant += f"_vs_{run}" + ("" if base_steps == base_comp["ddim_steps"] else f"_ddim{base_steps}")
     save_path = os.path.join(save_dir, f"{os.path.splitext(os.path.basename(args.checkpoint))[0]}"
                                        f"_{args.split}{variant}_report.txt")
     with open(save_path, "w") as f:

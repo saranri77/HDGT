@@ -147,6 +147,7 @@ parser.add_argument('--start_epoch', type=int, default=None, help='epoch to star
 parser.add_argument('--dev_mode', type=str, default="False", help='development mode')
 parser.add_argument('--ddp_mode', type=str, default="False", help='DDP mode')
 parser.add_argument('--port', type=str, default="31243", help='DDP port')
+parser.add_argument('--seed', type=int, default=0, help="the run's random seed: weight initialisation, dropout, diffusion noise and the batch order all come from it, and it is saved in the checkpoint. Train several seeds (e.g. 0 1 2 3 4) and report mean +- std; on a GPU two runs with one seed can still differ slightly (atomic scatter adds)")
 parser.add_argument('--amp', type=str, default="none", help='mixed precision: none, fp16, bf16')
 
 #### Goal predictor
@@ -361,13 +362,14 @@ def goal_scale_extra(model):
 def main():
     args = parser.parse_args()
     gpu_count = torch.cuda.device_count()
-    global_seed = int(args.port)
+    global_seed = args.seed
     
     print("=" * 80)
     print("HDGT FULL MODEL (hdgt_full, TrajNet split of SDD): goal distribution + minimum-jerk prior + diffusion + refiner + RankNN ranker")
     print("=" * 80)
     print(f"GPU Count: {gpu_count}, Seed: {global_seed}")
     print(f"Coordinate Scale: {SCALE_FACTOR} (metrics in original pixels)")
+    print(f"Trajectory predictions per agent: K={args.num_prediction}")
     print("-" * 80)
     on = lambda v: "ON" if flag_on(v) else "OFF"
     if not flag_on(args.use_goal_predictor):
@@ -444,10 +446,17 @@ def main_worker(gpu, gpu_count, global_seed, args):
     
     print(f"GPU: {gpu}, Global Rank: {global_rank}, World Size: {gpu_count}")
     
-    seed_num = random.randint(0, 1000000)
+    # Every random stream comes from --seed, offset by the rank so each GPU draws its own dropout and
+    # noise (DistributedDataParallel copies rank 0's initial weights to the others). The batch order
+    # comes from --seed too (obtain_dataset). Deterministic cuDNN convolutions; GPU training is still not
+    # bit-exact, since the scatter adds behind indexing and message passing run in any order
+    seed_num = global_seed
     torch.manual_seed(seed_num + global_rank)
     random.seed(seed_num + global_rank)
     np.random.seed(seed_num + global_rank)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    print(f"Seed: {seed_num} (+ rank {global_rank})")
 
     if gpu_count > 1:
         dist.init_process_group(backend="nccl", world_size=gpu_count, init_method=init_port, rank=global_rank)
@@ -522,7 +531,8 @@ def main_worker(gpu, gpu_count, global_seed, args):
         differ = {k: saved[k] for k in ("use_goal_predictor", "goal_predictor", "use_diffusion", "use_refiner",
                                        "use_ranker", "ranker_map", "ranker_image", "ranker_image_size",
                                        "ranker_image_px", "ranker_models", "bus_as_car", "goal_map_crop",
-                                       "goal_reach_prior", "goal_grid_cells", "goal_crop_cells", "goal_hidden")
+                                       "goal_reach_prior", "goal_grid_cells", "goal_crop_cells", "goal_hidden",
+                                       "seed")   # the batch order of a resumed run is replayed from its seed
                   if k in saved and saved[k] != getattr(args, k)}
         # Absent in checkpoints from before these options: off
         for k in ("decoder_map", "refiner_map", "use_prior"):
