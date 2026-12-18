@@ -448,14 +448,12 @@ def main_worker(gpu, gpu_count, global_seed, args):
     
     # Every random stream comes from --seed, offset by the rank so each GPU draws its own dropout and
     # noise (DistributedDataParallel copies rank 0's initial weights to the others). The batch order
-    # comes from --seed too (obtain_dataset). Deterministic cuDNN convolutions; GPU training is still not
-    # bit-exact, since the scatter adds behind indexing and message passing run in any order
+    # comes from --seed too (obtain_dataset). GPU training is still not bit-exact, since the scatter adds
+    # behind indexing and message passing run in any order
     seed_num = global_seed
     torch.manual_seed(seed_num + global_rank)
     random.seed(seed_num + global_rank)
     np.random.seed(seed_num + global_rank)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
     print(f"Seed: {seed_num} (+ rank {global_rank})")
 
     if gpu_count > 1:
