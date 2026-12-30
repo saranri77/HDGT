@@ -37,6 +37,13 @@ The full HDGT model, every component behind a flag (train.py's defaults in brack
                   direction to the nearest forbidden shape; the refiner gets the same distances
                   for every observed and refined point. No loss and no rule
 
+ORIGINAL HDGT (ablation v0): --original_hdgt True, or switching the diffusion, the ranker, the goal
+predictor, the prior and the map all off (train.resolve_original_hdgt), replaces everything above but
+the encoder by the original HDGT's own decoder, its loss and its mode confidences
+(OriginalRefineDecoder, original_hdgt_loss). The encoder is the one of every other version
+(HDGT_encoder), with the original's initialisation (original_hdgt_weights_init). Every part of it is
+marked "ORIGINAL HDGT" in this file and in train.py.
+
 --bus_as_car (sdd_dataset) sends buses through the car weights. The main class is `HDGT_model`.
 """
 
@@ -169,6 +176,8 @@ class SEBasicBlock(nn.Module):
         if self.downsample is not None:
             identity = self.downsample(identity)
         out = self.conv1(self.act(self.bn1(x)))
+        # The original HDGT's code reads x here, so its first convolution has no effect; fixed in every
+        # version, ORIGINAL HDGT (v0) included
         out = self.conv2(self.act(self.bn2(out)))
         if self.in_c == self.out_c:
             out = self.se(out)
@@ -194,7 +203,8 @@ class AgentTemporalEncoder(nn.Module):
         super().__init__()
         obs_len = args.obs_len
         kernel_size_dic = {0: obs_len, 1: max(obs_len // 2, 3)}
-        self.temporal_layers = torch.nn.ModuleList([TemporalBlock(args.hidden_dim, kernel_size_dic[_]) for _ in range(2)])
+        self.temporal_layers = torch.nn.ModuleList([
+            TemporalBlock(args.hidden_dim, kernel_size_dic[_]) for _ in range(2)])
     def forward(self, feat):
         feat = self.temporal_layers[0](feat)
         for _ in range(1, len(self.temporal_layers)):
@@ -619,7 +629,9 @@ class MapHetGNN(nn.Module):
 
 
 class HDGT_encoder(nn.Module):
-    """HDGT encoder: agent nodes, plus map nodes with --use_map_nodes."""
+    """HDGT encoder: agent nodes, plus map nodes with --use_map_nodes. The same for every
+    version, ORIGINAL HDGT (v0) included. It fixes two slips of the original's code: the agent-agent
+    edge update it loses, and the first convolution SEBasicBlock ignores."""
     def __init__(self, input_dim, args):
         super().__init__()
         self.hidden_dim = args.hidden_dim
@@ -730,6 +742,8 @@ class HDGT_encoder(nn.Module):
             output_agent_n_fea, output_in_agent_e_fea = self.agent_gnns[i](input_dic)
             g.nodes["agent"].data["a_n_hidden"] = output_agent_n_fea
             g.edges["self"].data["a_e_hidden"] = output_in_agent_e_fea[0]
+            # In every version, ORIGINAL HDGT (v0) included: the original's code loses this update by
+            # storing it under a misspelt name ("a_e_hideen") that nothing reads
             g.edges["other"].data["a_e_hidden"] = output_in_agent_e_fea[1]
             if self.use_map:
                 g.edges["m2a"].data["m2a_e_hidden"] = output_in_agent_e_fea[2]
@@ -2816,6 +2830,212 @@ class DiffusionRefiner(nn.Module):
 
 
 # =============================================================================
+# ORIGINAL HDGT (ablation v0, --original_hdgt True): its decoder and its loss
+# =============================================================================
+# Used ONLY by v0; no other version builds or calls anything in this section. Taken from the original
+# HDGT as adapted to SDD (branch hdgt_sdd), with the same layers, names and arithmetic:
+#   1. K learned mode queries per agent attend to the agent's neighbours (OriginalRefineContextModule)
+#   2. a regression head outputs the K trajectories, a classification head one confidence per mode
+#   3. 5 temporal refinement steps correct the K trajectories
+#   4. loss = SmoothL1 of the mode closest to the truth + cross-entropy that this mode is the most
+#      confident one (original_hdgt_loss)
+# At inference the confidences order the K trajectories, so ADE/FDE read the most confident one.
+# There is no diffusion, prior, goal predictor, ranker or map, and DiffusionRefiner is not used. The
+# encoder is the shared one (HDGT_encoder), which fixes two slips of the original's.
+
+# The components v0 does not have: train.py switches them off with --original_hdgt True
+ORIGINAL_HDGT_OFF = ("use_diffusion", "use_prior", "use_goal_predictor", "use_ranker", "use_refiner",
+                     "use_map_nodes", "decoder_map", "refiner_map", "goal_map_crop", "goal_reach_prior",
+                     "ranker_map", "ranker_image")
+# The original HDGT's gradient clipping: one norm over the whole model
+ORIGINAL_HDGT_CLIP_NORM = 10.0
+
+
+class OriginalRefineCNN(nn.Module):
+    """ORIGINAL HDGT (v0): dilated temporal convolutions with SE attention, normalised after each
+    convolution (RefineCNN above, of DiffusionRefiner, normalises before it)"""
+    def __init__(self, in_c, dilation=1):
+        super().__init__()
+        self.conv1 = nn.Conv1d(in_c, in_c, kernel_size=3, dilation=dilation, padding=dilation)
+        self.gn1 = nn.GroupNorm(num_groups=in_c, num_channels=in_c)
+        self.conv2 = nn.Conv1d(in_c, in_c, kernel_size=3, dilation=dilation, padding=dilation)
+        self.gn2 = nn.GroupNorm(num_groups=in_c, num_channels=in_c)
+        self.act = nn.ReLU(inplace=True)
+        self.se = SEBlock(in_c)
+
+    def forward(self, x):
+        out = self.act(self.gn1(self.conv1(x)))
+        out = self.act(self.gn2(self.conv2(out)))
+        return self.act(self.se(out) + x)
+
+
+class OriginalRefineContextLayer(nn.Module):
+    """ORIGINAL HDGT (v0): the K mode queries of each agent attend to its neighbours' edge states"""
+    def __init__(self, args):
+        super().__init__()
+        self.num_prediction = args.num_prediction
+        self.hidden_dim = args.hidden_dim
+        self.head_dim = args.head_dim
+        self.n_head = self.hidden_dim // self.head_dim
+        self.attention = ScaledDotProductAttention(temperature=np.power(self.head_dim, 0.5), args=args)
+        self.wq = nn.Sequential(
+            nn.LayerNorm(self.hidden_dim),
+            nn.Linear(self.hidden_dim, self.n_head * self.head_dim, bias=False),
+        )
+        # One set of keys and values: SDD has agent-agent edges only (Waymo also had lanes and polygons)
+        self.wkvs = nn.ModuleList([nn.Sequential(
+            nn.LayerNorm(self.hidden_dim),
+            nn.Linear(self.hidden_dim, self.n_head * self.head_dim * 2, bias=False),
+        )])
+        self.attn_fc = nn.Sequential(
+            nn.Linear(self.n_head * self.head_dim, self.hidden_dim, bias=True),
+            nn.Dropout(args.dropout),
+        )
+        self.ffn = PositionwiseFeedForward(self.hidden_dim, self.hidden_dim * 4, args.dropout)
+
+    def forward(self, raw_q, neighbour_lis):
+        """raw_q (N, K, hidden); neighbour_lis: N tensors (M_i, hidden), M_i may be 0"""
+        n, k, h, d = raw_q.shape[0], self.num_prediction, self.n_head, self.head_dim
+        q = self.wq(raw_q).view(n, k * h, d)
+        kv_lis = self.wkvs[0](torch.cat(neighbour_lis, dim=0)).split([len(e) for e in neighbour_lis], dim=0)
+        attended = []
+        for i, kv in enumerate(kv_lis):
+            if kv.shape[0] == 0:        # no neighbour: nothing to attend to
+                attended.append(raw_q.new_zeros((1, k, h * d)))
+                continue
+            kv = kv.view(-1, h, d * 2).unsqueeze(1).repeat(1, k, 1, 1).view(-1, k * h, d * 2).transpose(0, 1)
+            out, _ = self.attention(q=q[i].unsqueeze(1), k=kv[..., :d], v=kv[..., d:])
+            attended.append(out.view(1, k, h * d).to(raw_q.dtype))
+        return self.ffn(self.attn_fc(torch.cat(attended, dim=0)) + raw_q)
+
+
+class OriginalRefineContextModule(nn.Module):
+    """ORIGINAL HDGT (v0): one query per mode from the agent's encoder feature and a learned mode
+    embedding, through two OriginalRefineContextLayers. Returns (N, K, hidden)"""
+    def __init__(self, args):
+        super().__init__()
+        self.num_prediction = args.num_prediction
+        self.modal_emb = nn.Parameter(torch.zeros(args.num_prediction, args.hidden_dim))
+        nn.init.normal_(self.modal_emb)
+        self.init_q = MLP(args.hidden_dim * 2, args.hidden_dim * 4, args.hidden_dim, nn.LayerNorm, prenorm=True)
+        self.refine_context_layer = nn.ModuleList([OriginalRefineContextLayer(args) for _ in range(2)])
+
+    def forward(self, agent_ids, input_dic):
+        g = input_dic["graph_lis"]
+        agent_fea = g.nodes["agent"].data["a_n_hidden"][agent_ids]
+        q = torch.cat([agent_fea.unsqueeze(1).repeat(1, self.num_prediction, 1),
+                       self.modal_emb.unsqueeze(0).repeat(agent_fea.shape[0], 1, 1)], dim=-1)
+        q = self.init_q(q) + self.modal_emb
+        edge_fea = g.edges["other"].data["a_e_hidden"]
+        neighbour_lis = [edge_fea[g.in_edges(etype="other", v=agent_id, form="eid")] for agent_id in agent_ids]
+        for layer in self.refine_context_layer:
+            q = layer(q, neighbour_lis) + self.modal_emb
+        return q
+
+
+class OriginalRefineLayer(nn.Module):
+    """ORIGINAL HDGT (v0): one refinement step, the correction of the K trajectories from the observed
+    track followed by the current prediction"""
+    def __init__(self, d_in, d_hid, args):
+        super().__init__()
+        self.obs_len = args.obs_len
+        self.in_linear = nn.Linear(d_in, d_hid)
+        self.context_mlp = MLP(args.hidden_dim, args.hidden_dim // 2, d_hid, norm=nn.LayerNorm, prenorm=True)
+        self.fuse_linear = nn.Linear(d_hid * 2, d_hid)
+        self.cnns = nn.Sequential(
+            OriginalRefineCNN(d_hid, dilation=1),
+            OriginalRefineCNN(d_hid, dilation=2),
+            OriginalRefineCNN(d_hid, dilation=5),
+            OriginalRefineCNN(d_hid, dilation=1),
+        )
+        self.out_linear = MLP(d_hid, d_hid, 2, norm=None)
+
+    def forward(self, x, context):
+        """x (N, K, obs_len + pred_len, 2), context (N, K, hidden) -> (N, K, pred_len, 2)"""
+        n, k, t_len, _ = x.shape
+        context = self.context_mlp(context).unsqueeze(-2).repeat(1, 1, t_len, 1)
+        output = self.fuse_linear(torch.cat([context, self.in_linear(x)], dim=-1))
+        output = self.cnns(output.view(n * k, t_len, -1).transpose(1, 2)).transpose(1, 2)
+        return self.out_linear(output.reshape(n, k, t_len, -1)[:, :, self.obs_len:, :])
+
+
+class OriginalRefineDecoder(nn.Module):
+    """ORIGINAL HDGT (v0): the decoder of one agent type (HDGT_model builds six). A regression head
+    gives the K trajectories, a classification head their confidences, and REFINE_STEPS refinement
+    steps follow"""
+    def __init__(self, args):
+        super().__init__()
+        self.num_prediction = args.num_prediction
+        self.pred_len = args.pred_len
+        self.refine_layer_lis = nn.ModuleList(
+            [OriginalRefineLayer(2, args.hidden_dim // 4, args) for _ in range(REFINE_STEPS)])
+        self.refine_context_attn = OriginalRefineContextModule(args)
+        # The regression head: per-step velocities, summed to positions in forward
+        self.reg_mlp = nn.Sequential(
+            nn.Linear(args.hidden_dim, args.hidden_dim * 2),
+            nn.ReLU(inplace=True),
+            nn.Linear(args.hidden_dim * 2, args.hidden_dim * 4),
+            nn.ReLU(inplace=True),
+            nn.Linear(args.hidden_dim * 4, args.pred_len * 2),
+        )
+        # The classification head: one confidence logit per mode
+        self.cls_mlp = nn.Sequential(
+            nn.Linear(args.hidden_dim, args.hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(args.hidden_dim, args.hidden_dim // 2),
+            nn.ReLU(inplace=True),
+            nn.Linear(args.hidden_dim // 2, 1),
+        )
+
+    def forward(self, agent_ids, obs_trajectories, input_dic):
+        """agent_ids (N,): the targets' graph nodes; obs_trajectories (N, obs_len, 2). Returns
+            cls_res (N, K)                     confidence logits
+            reg_res (N, 1 + refine, K, T, 2)   POSITIONS: the regression head's, then every refinement"""
+        n = len(agent_ids)
+        context = self.refine_context_attn(agent_ids, input_dic) / 10.0
+        cls_res = self.cls_mlp(context).view(n, self.num_prediction)
+        reg_res = torch.cumsum(self.reg_mlp(context).view(n, self.num_prediction, self.pred_len, 2), dim=-2)
+        reg_res_lis = [reg_res]
+        obs = obs_trajectories.unsqueeze(1).repeat(1, self.num_prediction, 1, 1)
+        for refine_layer in self.refine_layer_lis:
+            # detached: each step learns its own correction only
+            reg_res = reg_res + refine_layer(torch.cat([obs, reg_res.detach()], dim=-2), context)
+            reg_res_lis.append(reg_res)
+        return cls_res, torch.stack(reg_res_lis, dim=1)
+
+
+def original_hdgt_loss(cls_res, reg_res, labels, masks, cls_weight, reg_weight):
+    """ORIGINAL HDGT (v0): the training loss, winner takes all.
+
+    The mode closest to the truth after the last refinement is the winner. Regression: the winner's
+    SmoothL1 error, averaged over the regression head's output and every refinement. Classification:
+    cross-entropy with the winner as the class. The normalisation is the original's: the regression
+    term is divided by each agent's number of valid steps + 1 and by the batch's number of valid steps.
+
+    cls_res (N, K), reg_res (N, 1 + refine, K, T, 2) from OriginalRefineDecoder; labels (N, T, 2)
+    positions; masks (N, T). Returns (total, regression term, classification term), both weighted"""
+    error = F.smooth_l1_loss(reg_res, labels[:, None, None].expand_as(reg_res), reduction="none").mean(-1)
+    steps = masks.sum(dim=-1)
+    error = (error * masks[:, None, None]).sum(-1) / (steps[:, None, None] + 1)       # (N, 1 + refine, K)
+    winner = error[:, -1].argmin(dim=-1)
+    rows = torch.arange(len(winner), device=winner.device)
+    reg_loss = reg_weight * error[rows, :, winner].mean(dim=1).sum() / steps.sum()
+    cls_loss = cls_weight * F.cross_entropy(cls_res, winner)
+    return reg_loss + cls_loss, reg_loss, cls_loss
+
+
+def original_hdgt_weights_init(m):
+    """ORIGINAL HDGT (v0): its initialisation, for the whole model. weights_init, which every other
+    version uses, differs in the Linear layers only (truncated normal, std 0.02)"""
+    if isinstance(m, nn.Linear):
+        nn.init.xavier_normal_(m.weight)
+        if m.bias is not None:
+            nn.init.constant_(m.bias, 0)
+    else:
+        weights_init(m)
+
+
+# =============================================================================
 # Main Model: HDGT with goal distribution, diffusion, refiner and ranker
 # =============================================================================
 
@@ -2930,6 +3150,16 @@ class HDGT_model(nn.Module):
         self.use_diffusion = flag_on(getattr(args, 'use_diffusion', True))
         self.use_refiner = flag_on(getattr(args, 'use_refiner', True))
         self.use_ranker = flag_on(getattr(args, 'use_ranker', True))
+
+        # ORIGINAL HDGT (v0): its own decoder and loss instead of every component above
+        self.original_hdgt = flag_on(getattr(args, 'original_hdgt', False))
+        if self.original_hdgt:
+            still_on = [flag for flag in ORIGINAL_HDGT_OFF if flag_on(getattr(args, flag, True))]
+            if still_on:
+                raise ValueError("--original_hdgt True has none of these, switch them off: " + ", ".join(still_on))
+            self.original_cls_weight = float(getattr(args, 'original_cls_weight', 0.1))
+            self.original_reg_weight = float(getattr(args, 'original_reg_weight', 50.0))
+        self.last_original_losses = None
 
         # Goal predictor
         self.goal_predictor_type = getattr(args, 'goal_predictor', 'heatmap')
@@ -3052,6 +3282,9 @@ class HDGT_model(nn.Module):
             n_models=int(getattr(args, 'ranker_models', 5))) if self.use_ranker else None
         # The decoder's map tokens (built last, so every other part starts as without it)
         self.path_map_encoder = PathMapEncoder(args.hidden_dim, self.path_map_cells) if self.decoder_map else None
+        # ORIGINAL HDGT (v0): one decoder per agent type
+        self.original_decoder = (nn.ModuleList([OriginalRefineDecoder(args) for _ in range(6)])
+                                 if self.original_hdgt else None)
 
         # The class statistics behind the s_n floors: no parameters and nothing in the state_dict
         # (train.py saves them in the checkpoint's extra dict; test_sdd.py loads them back)
@@ -3214,6 +3447,27 @@ class HDGT_model(nn.Module):
                    for ranker in rankers_of(self.ranker)]
         return positions, outputs
 
+    def _original_hdgt_forward(self, input_dic, target_agent_ids, target_agent_types, obs_trajectories):
+        """ORIGINAL HDGT (v0): everything after the encoder. Each target goes through its agent type's
+        decoder. Training: the loss (original_hdgt_loss), its two terms kept in last_original_losses for
+        the log. Inference: the K trajectories (N, K, T, 2) as positions, most confident mode first"""
+        n, k = len(target_agent_ids), self.num_samples
+        cls_res = obs_trajectories.new_zeros((n, k))
+        reg_res = obs_trajectories.new_zeros((n, REFINE_STEPS + 1, k, self.pred_len, 2))
+        for agent_type_index, decoder in enumerate(self.original_decoder):
+            rows = torch.where(target_agent_types == agent_type_index)[0]
+            if len(rows) != 0:
+                type_cls, type_reg = decoder(target_agent_ids[rows], obs_trajectories[rows], input_dic)
+                cls_res[rows], reg_res[rows] = type_cls.to(cls_res.dtype), type_reg.to(reg_res.dtype)
+        if self.training:
+            total_loss, reg_loss, cls_loss = original_hdgt_loss(
+                cls_res, reg_res, input_dic["label_pos_lis"], input_dic["label_mask_lis"],
+                self.original_cls_weight, self.original_reg_weight)
+            self.last_original_losses = {"reg": reg_loss.detach(), "cls": cls_loss.detach()}
+            return total_loss
+        order = torch.argsort(cls_res, dim=1, descending=True)
+        return reg_res[:, -1].gather(1, order[:, :, None, None].expand(-1, -1, self.pred_len, 2))
+
     def forward(self, input_dic):
         """
         Forward pass for training and inference.
@@ -3265,6 +3519,25 @@ class HDGT_model(nn.Module):
             for agent_type_idx in range(6)
         ]
         n_target, n_goal = target_agent_features.shape[0], self.num_samples
+
+        if self.original_hdgt:
+            # ORIGINAL HDGT (v0): its own decoder and loss; nothing below this block runs
+            obs_trajectories = all_agent_raw_traj[target_agent_ids]
+            result = self._original_hdgt_forward(input_dic, target_agent_ids, target_agent_types, obs_trajectories)
+            if self.training:
+                # the class scales are kept as in every version (they are saved in the checkpoint)
+                self.goal_class_scale.update(input_dic["goal_pos_lis"].float(), target_agent_types)
+                self.last_goal_stats = {}
+                zero = torch.zeros((), device=result.device)
+                return result, zero, zero, zero, zero, pred_indice_bool_type_lis, report_types
+            # What test_sdd.py and train.py's validation read after a pass: no goals, no diffusion
+            self.last_goal_s = motion_scale(obs_trajectories, self.goal_class_floors()[target_agent_types],
+                                            self.pred_len).detach()
+            self.last_goals_head_order = self.last_predicted_goals = result.new_zeros((n_target, n_goal, 2))
+            self.last_goal_prob = self.last_goal_centre = self.last_goal_logits = None
+            self.last_chain_start = self.last_diffusion_positions = self.last_pred_error = None
+            self.output_is_positions = True
+            return result, pred_indice_bool_type_lis, report_types
 
         if self.training:
             # ═════════════════════════════════════════════════════════════

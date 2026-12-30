@@ -128,6 +128,11 @@ parser.add_argument('--use_goal_predictor', type=str, default="True", help='pred
 parser.add_argument('--use_diffusion', type=str, default="True", help='draw the K chains with the goal-conditioned diffusion decoder (DDIM); False = the K chains start as the prior (--use_prior), or else as straight lines to the K goals (constant velocity without goals), which the refiner refines (True/False)')
 parser.add_argument('--use_ranker', type=str, default="True", help='order the K chains with the RankNN ranker (its pick gives ADE/FDE); False = the chains keep the goal order, most likely goal first (True/False)')
 
+#### ORIGINAL HDGT (ablation v0)
+parser.add_argument('--original_hdgt', type=str, default="False", help="ORIGINAL HDGT (v0): after the encoder, the original HDGT's own decoder (K mode queries, a regression head for the trajectories, a classification head for their confidences, 5 refinement steps), its loss (SmoothL1 of the closest mode + cross-entropy) and its order (most confident mode first). Switches every other component and all map information off, whatever their flags say. Also on by itself when the diffusion, the ranker, the goal predictor, the prior and the map are all switched off (True/False)")
+parser.add_argument('--original_cls_weight', type=float, default=0.1, help="ORIGINAL HDGT (v0) only: weight of its classification loss (the original's --cls_weight)")
+parser.add_argument('--original_reg_weight', type=float, default=50.0, help="ORIGINAL HDGT (v0) only: weight of its regression loss (the original's --reg_weight)")
+
 #### Model Architecture
 parser.add_argument('--num_of_gnn_layer', type=int, default=6, help='HDGT encoder layers')
 parser.add_argument('--hidden_dim', type=int, default=256, help='hidden dimension')
@@ -196,7 +201,7 @@ parser.add_argument('--ranker_models', type=int, default=5, help='rankers traine
 parser.add_argument('--bus_as_car', type=str, default="True", help="buses go through the car's weights wherever the model has a set per agent type (encoder, goal predictor, denoiser, ranker): the train split has 32 buses against 207 cars (True/False); the metrics keep them apart")
 
 #### Log
-parser.add_argument('--use_val_split', type=str, default="True", help='select checkpoints on the TrajNet validation videos (sdd/TrajNet/validation, True) instead of the test videos (False, leaks; the validation videos then join training)')
+parser.add_argument('--use_val_split', type=str, default="True", help='select checkpoints on the TrajNet validation videos (sdd/Standard_Trajnet/validation, True) instead of the test videos (False, leaks; the validation videos then join training)')
 parser.add_argument('--val_every_train_step', type=int, default=-1, help='validation frequency')
 parser.add_argument('--name', type=str, default="Hdgt_full", help='experiment name')
 
@@ -331,7 +336,8 @@ def make_recorder(agent_type_lis, length_lis, metric_type_lis):
     recorder = {f"{agent_type}_{length}_{metric_type}": AverageMeter()
                 for agent_type in agent_type_lis for length in length_lis for metric_type in metric_type_lis}
     for name in (("loss", "diffusion_loss", "refiner_loss", "goal_loss", "goal_recon_loss",
-                  "ranker_loss", "hit1", "meanrank", "rank_top1_ade", "rank_rand_ade", "rank_orac_ade")
+                  "ranker_loss", "original_reg", "original_cls",    # original_*: ORIGINAL HDGT (v0) only
+                  "hit1", "meanrank", "rank_top1_ade", "rank_rand_ade", "rank_orac_ade")
                  + tuple("goal_" + key for key in GOAL_LOG_KEYS)):
         recorder[name] = AverageMeter()
     return recorder
@@ -359,11 +365,33 @@ def goal_scale_extra(model):
             "goal_class_count": m.goal_class_scale.count.tolist()}
 
 
+def resolve_original_hdgt(args):
+    """Whether this run is the ORIGINAL HDGT (v0): with --original_hdgt True, or with the diffusion, the
+    ranker, the goal predictor, the prior and the map all switched off. Its own decoder (regression and
+    classification heads, 5 refinement steps) then replaces every other component, --use_refiner
+    included, so they are all switched off in args"""
+    if not flag_on(args.original_hdgt):
+        if any(flag_on(getattr(args, flag)) for flag in ("use_diffusion", "use_ranker", "use_goal_predictor", "use_prior")):
+            return False
+        # The map inputs something would still read; the others belong to components that are off
+        map_on = [flag for flag in ("use_map_nodes",) + (("refiner_map",) if flag_on(args.use_refiner) else ())
+                  if flag_on(getattr(args, flag))]
+        if map_on:
+            raise ValueError("the diffusion, the ranker, the goal predictor and the prior are all off, but the map is "
+                             "still on. For the original HDGT add " + " ".join(f"--{flag} False" for flag in map_on))
+        args.original_hdgt = "True"
+    for flag in importlib.import_module("model").ORIGINAL_HDGT_OFF:
+        setattr(args, flag, "False")
+    return True
+
+
 def main():
     args = parser.parse_args()
     gpu_count = torch.cuda.device_count()
     global_seed = args.seed
-    
+
+    original_hdgt = resolve_original_hdgt(args)
+
     print("=" * 80)
     print("HDGT FULL MODEL (hdgt_full, TrajNet split of SDD): goal distribution + minimum-jerk prior + diffusion + refiner + RankNN ranker")
     print("=" * 80)
@@ -406,8 +434,14 @@ def main():
         diff_desc = "OFF (the K chains start as the prior's paths)"
     else:
         diff_desc = "OFF (the K chains start as straight lines to the goals; constant velocity without goals)"
+    if original_hdgt:
+        diff_desc = "OFF"
     print("COMPONENTS:")
     print(f"  Encoder: HDGT heterogeneous graph; map nodes {on(args.use_map_nodes)}")
+    if original_hdgt:
+        print(f"  Decoder: ORIGINAL HDGT (v0): regression head + classification head + 5 refinement steps; loss = "
+              f"{args.original_reg_weight:g} x SmoothL1 of the closest mode + {args.original_cls_weight:g} x "
+              f"cross-entropy; most confident mode first. Every other module and the map are OFF")
     print(f"  Prior (minimum jerk from the observed velocity to each goal, damping {args.prior_damping}): {prior_desc}")
     print(f"  Goal predictor (weight {args.goal_loss_weight}): {goal_desc}"
           f"{'' if flag_on(args.goal_detach_encoder) else '; also trains the encoder (--goal_detach_encoder False)'}")
@@ -416,7 +450,7 @@ def main():
     print(f"  Ranker: " + (f"{args.ranker_models} x TrajRankNN (map features {on(args.ranker_map)}, image "
                            + (f"{args.ranker_image_size} cells x {args.ranker_image_px:g} px" if flag_on(args.ranker_image) else "OFF")
                            + f"), loss weight {args.ranker_loss_weight} once the goal curriculum is done"
-                           if flag_on(args.use_ranker) else "OFF (the chains keep the goal order)"))
+                           if flag_on(args.use_ranker) else "OFF" if original_hdgt else "OFF (the chains keep the goal order)"))
     dec_map = (("ON (map tokens of a " + f"{args.path_map_cells}x{args.path_map_cells} crop + point distances)"
                 if flag_on(args.decoder_map) else "OFF") if flag_on(args.use_diffusion) else "n/a (no decoder)")
     ref_map = (("ON (point distances)" if flag_on(args.refiner_map) else "OFF") if flag_on(args.use_refiner)
@@ -482,7 +516,9 @@ def main_worker(gpu, gpu_count, global_seed, args):
         print("TensorBoard:", tensorboard_dir)
         print("Log Directory:", log_dir)
         shutil.copyfile(__file__, os.path.join(log_dir, "train.py"))
-        shutil.copyfile("model.py", os.path.join(log_dir, "model.py"))
+        # sdd_dataset.py holds the split and the interaction ranges, prior_study.py the prior's fit
+        for source in ("model.py", "sdd_dataset.py", "prior_study.py"):
+            shutil.copyfile(source, os.path.join(log_dir, source))
 
     model_module = importlib.import_module("model")
     
@@ -490,7 +526,7 @@ def main_worker(gpu, gpu_count, global_seed, args):
     # image settings
     for flag in ("use_refiner", "use_val_split", "use_map_nodes", "use_goal_predictor", "use_diffusion",
                  "use_ranker", "ranker_map", "ranker_image", "bus_as_car", "goal_map_crop", "goal_reach_prior",
-                 "decoder_map", "refiner_map", "use_prior"):
+                 "decoder_map", "refiner_map", "use_prior", "original_hdgt"):
         setattr(args, flag, flag_on(getattr(args, flag)))
     if not args.use_ranker:
         # nothing reads them: the loader cuts no image patches
@@ -512,6 +548,9 @@ def main_worker(gpu, gpu_count, global_seed, args):
     if model.diffusion_decoder is not None:
         nn.init.zeros_(model.diffusion_decoder.output_proj.weight)
         nn.init.zeros_(model.diffusion_decoder.output_proj.bias)
+    # ORIGINAL HDGT (v0) starts from the original's own initialisation
+    if model.original_hdgt:
+        model.apply(model_module.original_hdgt_weights_init)
 
     print("Loading Dataset...")
     train_dataloader, val_dataloader, train_sample_num, val_sample_num = obtain_dataset(global_rank, gpu_count, global_seed, args)
@@ -533,7 +572,7 @@ def main_worker(gpu, gpu_count, global_seed, args):
                                        "seed")   # the batch order of a resumed run is replayed from its seed
                   if k in saved and saved[k] != getattr(args, k)}
         # Absent in checkpoints from before these options: off
-        for k in ("decoder_map", "refiner_map", "use_prior"):
+        for k in ("decoder_map", "refiner_map", "use_prior", "original_hdgt"):
             if flag_on(saved.get(k, False)) != flag_on(getattr(args, k)):
                 differ[k] = flag_on(saved.get(k, False))
         # Absent in checkpoints from before them: the noise as the output, from pure noise
@@ -665,6 +704,8 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
     # Validation: the GOAL HEAD inputs of every batch (see the validation summary)
     goal_rows = []
     model_module = importlib.import_module("model")
+    # ORIGINAL HDGT (v0) clips at its own norm, which goes with the scale of its loss
+    clip_norm = model_module.ORIGINAL_HDGT_CLIP_NORM if flag_on(args.original_hdgt) else 1.0
 
     # Goal curriculum (only meaningful during training)
     if is_train:
@@ -752,12 +793,12 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                     if scaler is not None:
                         scaler.scale(loss).backward()
                         scaler.unscale_(optimizer)
-                        clip_grads(model, 1.0, flag_on(args.clip_ranker_separately))
+                        clip_grads(model, clip_norm, flag_on(args.clip_ranker_separately))
                         scaler.step(optimizer)
                         scaler.update()
                     else:
                         loss.backward()
-                        clip_grads(model, 1.0, flag_on(args.clip_ranker_separately))
+                        clip_grads(model, clip_norm, flag_on(args.clip_ranker_separately))
                         optimizer.step()
                     if scheduler is not None:
                         scheduler.step()
@@ -783,6 +824,10 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                         _m = model.module if hasattr(model, 'module') else model
                         if getattr(_m, "last_ranker_loss", None) is not None:
                             recorder["ranker_loss"].update(_m.last_ranker_loss.item(), num_of_sample)
+                        # ORIGINAL HDGT (v0): the two terms of its loss, weighted
+                        if _m.original_hdgt:
+                            for key, value in _m.last_original_losses.items():
+                                recorder["original_" + key].update(value.item(), num_of_sample)
                         # Goal-head terms, stashed the same way (see GOAL_LOG_KEYS)
                         goal_stats = {key: float(value) for key, value in (_m.last_goal_stats or {}).items()}
                         for key in GOAL_LOG_KEYS:
@@ -797,6 +842,9 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                         writer.add_scalar('Loss/goal', goal_loss.item(), current_step)
                         writer.add_scalar('Loss/goal_best_head', goal_recon_loss.item(), current_step)
                         writer.add_scalar('Learning_Rate', scheduler.get_last_lr()[0], current_step)
+                        if _m.original_hdgt:    # ORIGINAL HDGT (v0)
+                            for key, value in _m.last_original_losses.items():
+                                writer.add_scalar(f'Loss/original_{key}', value.item(), current_step)
                         for key in GOAL_LOG_KEYS:
                             if key in goal_stats:
                                 writer.add_scalar(f'Goal/{key}', goal_stats[key], current_step)
@@ -884,20 +932,26 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                         model_ref_log = model.module if hasattr(model, 'module') else model
                         print_text = f' Epoch: [{epoch}][{(batch_index+1)*batch_size*max(gpu_count,1)}/{num_sample}], '
                         print_text += f"Loss: {recorder['loss'].avg:.6f}, "
-                        print_text += f"Diffusion: {recorder['diffusion_loss'].avg:.6f}, "
-                        print_text += f"Refiner: {recorder['refiner_loss'].avg:.6f}, "
-                        print_text += f"Goal: {recorder['goal_loss'].avg:.6f}, "
-                        print_text += f"GoalBest: {recorder['goal_recon_loss'].avg:.6f}, "
+                        if model_ref_log.original_hdgt:     # ORIGINAL HDGT (v0): its two loss terms
+                            print_text += f"Regression: {recorder['original_reg'].avg:.6f}, "
+                            print_text += f"Classification: {recorder['original_cls'].avg:.6f}, "
+                        else:
+                            print_text += f"Diffusion: {recorder['diffusion_loss'].avg:.6f}, "
+                            print_text += f"Refiner: {recorder['refiner_loss'].avg:.6f}, "
+                            print_text += f"Goal: {recorder['goal_loss'].avg:.6f}, "
+                            print_text += f"GoalBest: {recorder['goal_recon_loss'].avg:.6f}, "
                         if recorder["ranker_loss"].count > 0:
                             gated = (not (model_ref_log.use_goal_predictor or model_ref_log.use_prior)
                                      or model_ref_log.goal_curriculum_alpha >= 1.0)
                             print_text += (f"Ranker: {recorder['ranker_loss'].avg:.3f}"
                                            f"{'' if gated else ' [not applied yet]'}, ")
-                        print_text += f"Curriculum: {model_ref_log.goal_curriculum_alpha:.3f}, "
+                        if not model_ref_log.original_hdgt:
+                            print_text += f"Curriculum: {model_ref_log.goal_curriculum_alpha:.3f}, "
                         print_text += f"Time: {time.time()-start_time:.2f}s, "
                         print_text += f"LR: {scheduler.get_last_lr()[0]:.2e}"
                         print(print_text, flush=True)
-                        print("   " + goal_log_text(recorder, model_ref_log, agent_type_lis), flush=True)
+                        if not model_ref_log.original_hdgt:
+                            print("   " + goal_log_text(recorder, model_ref_log, agent_type_lis), flush=True)
 
                     # Validation: every val_every_train_step batches if > 0,
                     # otherwise once at the end of the epoch. (The > 0 guard
@@ -912,6 +966,9 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
                             writer.add_scalar('Train_Epoch/goal_recon_loss', recorder["goal_recon_loss"].avg, epoch)
                             if recorder["ranker_loss"].count > 0:
                                 writer.add_scalar('Train_Epoch/ranker_loss', recorder["ranker_loss"].avg, epoch)
+                            for key in ("original_reg", "original_cls"):    # ORIGINAL HDGT (v0)
+                                if recorder[key].count > 0:
+                                    writer.add_scalar(f'Train_Epoch/{key}_loss', recorder[key].avg, epoch)
                             for key in GOAL_LOG_KEYS:
                                 if recorder["goal_" + key].count > 0:
                                     writer.add_scalar(f'Train_Epoch/goal_{key}', recorder["goal_" + key].avg, epoch)
@@ -975,6 +1032,8 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
         components = (f"goals {model_ref.goal_predictor_type if model_ref.use_goal_predictor else 'off'}, "
                       f"prior {on(model_ref.use_prior)}, diffusion {on(model_ref.use_diffusion)}, "
                       f"refiner {on(model_ref.use_refiner)}, ranker {on(model_ref.use_ranker)}")
+        if model_ref.original_hdgt:
+            components = "ORIGINAL HDGT (v0): regression + classification heads"
 
         print(f"\n{'='*80}")
         print(f"VALIDATION RESULTS - Epoch {epoch} [{components}]")
@@ -989,7 +1048,10 @@ def run_model(dataloader, num_sample, model, optimizer, scheduler, epoch, gpu, g
             rand_ade, orac_ade = recorder["rank_rand_ade"].avg, recorder["rank_orac_ade"].avg
             gap_closed = (100.0 * (rand_ade - recorder["rank_top1_ade"].avg) / (rand_ade - orac_ade)
                           if rand_ade - orac_ade > 1e-9 else 0.0)
-            print(f"{'Ranker' if model_ref.use_ranker else 'Goal order (no ranker)'}:  "
+            order_name = ("Ranker" if model_ref.use_ranker else
+                          "Classification head (ORIGINAL HDGT)" if model_ref.original_hdgt else
+                          "Goal order (no ranker)")
+            print(f"{order_name}:  "
                   f"hit@1 = {recorder['hit1'].avg:.1f}%  "
                   f"(chance {100.0/n_modes:.1f}%)   "
                   f"meanRank = {recorder['meanrank'].avg:.2f}  "

@@ -12,9 +12,11 @@ Conventions
   is its last observed position, the x axis its heading there.
 
 Track data: the standard TrajNet split of SDD (TRACK_FOLDER, SPLIT_FOLDERS)
-- sdd/TrajNet/train/<video>.pickle (30 videos), sdd/TrajNet/validation/ (13
-  videos, checkpoint selection) and sdd/TrajNet/test/ (17 videos, the final
-  holdout). The same 60 videos as the shapes and the reference images.
+- sdd/Standard_Trajnet/train/<video>.pickle (30 videos), .../validation/ (13
+  videos, checkpoint selection) and .../test/ (17 videos, the final holdout).
+  The same 60 videos as the shapes and the reference images. The train and test
+  pedestrians are exactly the published TrajNet samples (8494 and 2829, those of
+  Y-net); sdd preprocess/preprocess_standard_trajnet.py writes and checks them.
 - Each is a pandas DataFrame with columns
   ['trackId', 'frame', 'label', 'x', 'y', 'sceneId', 'metaId', 'xmin', 'ymin', 'xmax', 'ymax'].
 - Sampled at 2.5 FPS (every 12th frame of 30 FPS = 0.4 s), 8 observed steps
@@ -44,7 +46,7 @@ Map elements (hand-annotated with draw_shapes.py):
   test_sdd.py's MAP COMPLIANCE block.
 
 Shapes and reference images are not split: they stay in sdd/shapes and
-sdd/images (data_root_of), next to the TrajNet folder.
+sdd/images (data_root_of), next to the Standard_Trajnet folder.
 
 Reference images (sdd/images/<scene>/reference_video<N>.jpg):
 - Read only for the ranker's image clue (model.py --ranker_image): each
@@ -73,18 +75,18 @@ SCALE_FACTOR = 50.0
 
 # =============================================================================
 # TRAIN / VAL / TEST SPLIT: the standard TrajNet split of SDD
-# The track pickles are in <data_folder>/TrajNet/{train,validation,test}; the
+# The track pickles are in <data_folder>/TRACK_FOLDER/{train,validation,test}; the
 # shapes and the reference images stay in <data_folder>/shapes and
 # <data_folder>/images. Model selection, dev-time reports and visualizations
 # run on the validation folder. The test folder is the final holdout and should
 # be touched once, at the end. The split is by whole video.
 # =============================================================================
-TRACK_FOLDER = "TrajNet"
+TRACK_FOLDER = "Standard_Trajnet"
 SPLIT_FOLDERS = {"train": "train", "val": "validation", "test": "test"}
 
 
 def resolve_split_files(data_folder, split):
-    """Pickle paths for 'train', 'val' or 'test': <data_folder>/TrajNet/<train,
+    """Pickle paths for 'train', 'val' or 'test': <data_folder>/TRACK_FOLDER/<train,
     validation or test>. One source of truth so the train, test and
     visualization scripts cannot drift apart."""
     if split not in SPLIT_FOLDERS:
@@ -101,7 +103,7 @@ def split_videos(data_folder, split):
 
 
 def data_root_of(pkl_file):
-    """The data folder a track pickle belongs to: <root>/TrajNet/<split>/<video>.pickle
+    """The data folder a track pickle belongs to: <root>/TRACK_FOLDER/<split>/<video>.pickle
     -> <root>, which holds shapes/ and images/"""
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(pkl_file))))
 
@@ -165,9 +167,9 @@ G_CX, G_CY, G_HW, G_HH, G_TH, G_CIRC = range(6)
 MAP_EDGE_BASE_RANGE = {
     1: 2.0,   # Pedestrian: 100 px
     2: 4.0,   # Biker:      200 px
-    3: 4.0,   # Car:        200 px
+    3: 5.0,   # Car:        250 px
     4: 5.0,   # Bus:        250 px
-    5: 4.0,   # Cart:       200 px
+    5: 5.0,   # Cart:       250 px
     6: 4.0,   # Skater:     200 px
 }
 MAX_MAP_EDGE_PER_AGENT = 32
@@ -394,8 +396,8 @@ def fill_observation(frames, positions, obs_frames):
     states, extrapolates with the agent's velocity before its first and after its last state,
     and keeps a mask of the filled steps. The same is done here on SDD frames; SDD stores no
     velocities, so the interpolation is linear in position. Steps fall between an agent's
-    samples when it is missing for a while, or when it is sampled on other frames than the
-    window (each SDD trajectory is sampled from its own first frame).
+    samples when it is missing for a while: its track starts, ends or has a cut inside the
+    observation (every agent is sampled on the same frames 0, 12, 24, ...).
 
     Args:
         frames: (n,) sorted frames of the agent's samples inside the observation period, n >= 1
@@ -676,7 +678,7 @@ class SDDDataset(Dataset):
             row_track_ids = df['trackId'].values[order]
 
             # Windows: each metaId is one 20-timestep
-            # trajectory, sampled every 12 frames from its own first frame. One
+            # trajectory, sampled on the video's frames 0, 12, 24, ... One
             # sample per distinct trajectory start frame; its window is
             # start + 12*k, and the trajectories that start there are its targets,
             # so every trajectory is predicted exactly once. Windows overlap, so
@@ -1281,12 +1283,12 @@ def return_rel_e_feature(src_ref_coor, dst_ref_coor, src_ref_psi, dst_ref_psi):
 # on top, so a moving agent always sees further than a standing one.
 # =============================================================================
 map_size_lis = {
-    1: 3.0,   # Pedestrian: 150 px
-    2: 4.5,   # Biker:      225 px
-    3: 5.0,   # Car:        250 px
-    4: 5.0,   # Bus:        250 px
-    5: 4.0,   # Cart:       200 px
-    6: 4.5    # Skater:     225 px
+    1: 3.2,   # Pedestrian: 160 px
+    2: 4.6,   # Biker:      230 px
+    3: 5.2,   # Car:        260 px
+    4: 5.2,   # Bus:        260 px
+    5: 5.2,   # Cart:       260 px
+    6: 4.6    # Skater:     230 px
 }
 
 

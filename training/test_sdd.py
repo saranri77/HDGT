@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-Evaluation of an hdgt_full checkpoint, on the TrajNet split of SDD (sdd/TrajNet).
+Evaluation of an hdgt_full checkpoint, on the TrajNet split of SDD (sdd/Standard_Trajnet).
 
 Loads a checkpoint, runs inference on the chosen split, and saves a full
 metrics report as <checkpoint>_<split>_report.txt next to the checkpoint.
 
-Defaults to the VAL split (sdd/TrajNet/validation, 13 videos). The test split
-(sdd/TrajNet/test, 17 videos) is the final holdout: run it once, at the end, with
+Defaults to the VAL split (sdd/Standard_Trajnet/validation, 13 videos). The test split
+(sdd/Standard_Trajnet/test, 17 videos) is the final holdout: run it once, at the end, with
 --split test. A checkpoint trained on another split of SDD (hdgt_full's sdd/train) is
-flagged: its training videos include these.
+flagged: its training videos include these. --split train evaluates the videos the model was
+trained on, to check for overfitting (never a result), and adds TRAINING HISTORY: every epoch's
+training losses and validation metrics, read from the run's TensorBoard logs.
 
-Evaluation defaults to 2 DDIM steps. The number of predictions per agent comes from the checkpoint.
+The number of DDIM steps (--ddim_steps to change it) and of predictions per agent come from the checkpoint.
 The model is rebuilt from the settings train.py saves in the checkpoint: its sizes, its
 components (prior, goal predictor, diffusion, refiner, ranker, map nodes, map for the paths), the
 goal distribution's and the ranker's settings and the bus setting. Options added after the first
 hdgt_full checkpoints are off in checkpoints from before them. ADE/FDE are the ranker's first chain
 (without a ranker: the most likely goal's chain), minADE/minFDE the best of the K. The report adds
-RANKER RESULTS (with a ranker), MAP COMPLIANCE (paths entering shapes their agent may not enter),
+SCENE RESULTS (each scene's errors beside constant velocity's, and which scenes training never
+saw), RANKER RESULTS (with a ranker), MAP COMPLIANCE (paths entering shapes their agent may not enter),
 PRIOR AND EFFICIENCY (each chain's start and DDIM steps, how far the start is from the truth, the
 decoder's own chains before the refiner, and the inference time). Pass --speed_steps to also compare
 minADE, minFDE and inference time at other DDIM step counts. The report also adds
@@ -38,6 +41,7 @@ Usage:
     python test_sdd.py --checkpoint logs/Hdgt_full_DATE/snapshot/best_min_fde.pt \
         --baseline_checkpoint logs/Hdgt_full_noranker_DATE/snapshot/best_min_fde.pt
     python test_sdd.py --checkpoint logs/Hdgt_full_DATE/snapshot/best_min_fde.pt --split test
+    python test_sdd.py --checkpoint logs/Hdgt_full_DATE/snapshot/best_min_fde.pt --split train
 """
 
 import os
@@ -55,7 +59,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["DGLBACKEND"] = "pytorch"
 
 from sdd_dataset import (SDDDataset, SDD_collate_fn, SCALE_FACTOR, TRACK_FOLDER, resolve_split_files,
-                         rank_image_settings)
+                         split_videos, rank_image_settings)
 from sdd_dataset import BalancedBatchSampler
 
 
@@ -333,7 +337,8 @@ PICK_FLAGS = ("goal_pick", "goal_pick_iters", "goal_pick_alpha", "goal_pick_rese
 # before them
 LATER_OPTIONS = {"decoder_map": False, "refiner_map": False, "path_map_cells": 64,
                  "use_prior": False, "prior_damping": "speed", "decoder_target": "noise",
-                 "prior_noise": "same start", "prior_noise_ratio": 3.0}
+                 "prior_noise": "same start", "prior_noise_ratio": 3.0,
+                 "original_hdgt": False}     # ORIGINAL HDGT (v0), --original_hdgt
 
 
 def flag_on(value):
@@ -362,6 +367,7 @@ def components_of(settings):
             "use_prior": flag_on(a["use_prior"]), "prior_damping": a["prior_damping"],
             "use_diffusion": flag_on(a["use_diffusion"]), "use_refiner": flag_on(a["use_refiner"]),
             "use_ranker": flag_on(a["use_ranker"]), "use_map_nodes": flag_on(a["use_map_nodes"]),
+            "original_hdgt": flag_on(a["original_hdgt"]),
             "bus_as_car": flag_on(a["bus_as_car"]),
             "decoder_map": flag_on(a["decoder_map"]) and flag_on(a["use_diffusion"]),
             "refiner_map": flag_on(a["refiner_map"]) and flag_on(a["use_refiner"]),
@@ -391,6 +397,8 @@ def path_map_desc_of(comp):
 
 def ranker_desc_of(comp):
     """The ranker, for the report"""
+    if comp["original_hdgt"]:
+        return "none (ORIGINAL HDGT: its classification head orders the K modes, most confident first)"
     if not comp["use_ranker"]:
         return "none (the chains keep the goal order, most likely goal first)"
     clues = [name for name, on in (("map", comp["ranker_map"]), ("image", comp["ranker_image"])) if on]
@@ -411,6 +419,8 @@ def prior_desc_of(comp):
 def diffusion_desc_of(comp, ddim_steps, step_reference=30):
     """The diffusion decoder, for the report; ddim_steps: those evaluated with; step_reference:
     model.PRIOR_STEP_REFERENCE"""
+    if comp["original_hdgt"]:
+        return "OFF (ORIGINAL HDGT decoder: its regression head outputs the K trajectories)"
     if comp["use_diffusion"]:
         text = f"ON, {ddim_steps} DDIM steps"
         if comp["prior_noise"] == "chain":
@@ -477,7 +487,6 @@ def goal_scale(model, model_module, agent_types, pred_len):
     return s.cpu().numpy()
 
 
-DEFAULT_DDIM_STEPS = 2
 SPEED_WITHIN = 0.01        # PRIOR AND EFFICIENCY: "within 1% of its own minFDE at the evaluated steps"
 
 
@@ -760,6 +769,117 @@ def prior_efficiency_block(runs, agent_type_lis, n_bootstrap, seed):
     return lines
 
 
+def scene_of(video):
+    """bookstore_video4 -> bookstore"""
+    return video.rsplit("_video", 1)[0]
+
+
+def constant_velocity(model_module, data, pred_len):
+    """Every target's constant-velocity path (N, 1, pred_len, 2), one chain, in its own frame
+    (scaled): the mean velocity of its last 3 observed steps kept up (model.cv_endpoint). Nothing
+    in it is trained, so it measures how hard the trajectories are"""
+    first = np.cumsum([0] + list(data["neighbor_size_lis"]))[:-1]       # targets come first in a window
+    ids = np.concatenate([np.arange(i, i + n) for i, n in zip(first, data["pred_num_lis"])])
+    obs = data["graph_lis"].nodes["agent"].data["a_n_fea"][torch.as_tensor(ids)][..., :2]
+    end = model_module.cv_endpoint(obs.float(), pred_len).cpu().numpy()
+    return end[:, None, None, :] * (np.arange(1, pred_len + 1) / pred_len)[None, None, :, None]
+
+
+def scene_block(goal, train_scenes):
+    """SCENE RESULTS: the errors of each scene of the split at the full horizon, beside constant
+    velocity's on the same trajectories. train_scenes: the scenes the checkpoint was trained on,
+    or None if unknown"""
+    first = goal["ade"][:, 0], goal["fde"][:, 0]
+    columns = [first[0], first[1], goal["ade"].min(axis=1), goal["fde"].min(axis=1), goal["cv_ade"], goal["cv_fde"]]
+
+    def row(label, sel, note=""):
+        values = [np.nanmean(column[sel]) for column in columns]
+        ratios = [values[0] / values[4], values[1] / values[5]]
+        return (f"  {label:<18}{int(sel.sum()):>6}" + "".join(f"{value:>9.2f}" for value in values)
+                + "".join(f"{ratio:>8.2f}" for ratio in ratios) + (f"  {note}" if note else ""))
+
+    scenes = goal["scene"]
+    lines = [
+        "SCENE RESULTS  (full horizon, pixels, every trajectory counts once)",
+        "-" * 100,
+        "  ADE, FDE: the first chain. CV: constant velocity from the last 3 observed steps, nothing trained,",
+        "  so it shows how hard each scene is. ADE/CV, FDE/CV: the model's error over it, below 1 = better.",
+        "  Compare these ratios between splits: raw errors also differ because the splits differ in difficulty.",
+        f"  {'Scene':<18}{'N':>6}" + "".join(f"{name:>9}" for name in
+                                             ("ADE", "FDE", "minADE", "minFDE", "CV ADE", "CV FDE"))
+        + f"{'ADE/CV':>8}{'FDE/CV':>8}",
+        "  " + "-" * 96,
+        row("ALL", np.ones(len(scenes), dtype=bool)),
+    ]
+    if train_scenes is not None:
+        seen = np.isin(scenes, sorted(train_scenes))
+        if not seen.all():
+            if seen.any():
+                lines.append(row("in training", seen))
+            lines.append(row("not in training", ~seen))
+    lines.append("")
+    for scene in np.unique(scenes):
+        unseen = train_scenes is not None and scene not in train_scenes
+        lines.append(row(scene, scenes == scene, "not in training" if unseen else ""))
+    lines.append("=" * 80)
+    return lines
+
+
+HISTORY_TAGS = (("total", "Train_Epoch/loss"), ("diffusion", "Train_Epoch/diffusion_loss"),
+                ("refiner", "Train_Epoch/refiner_loss"), ("goal", "Train_Epoch/goal_loss"),
+                ("ranker", "Train_Epoch/ranker_loss"),
+                ("ADE", "Val/ade_selection_pixels"), ("FDE", "Val/fde_selection_pixels"),
+                ("minADE", "Val/min_ade_selection_pixels"), ("minFDE", "Val/min_fde_selection_pixels"))
+
+
+def training_history_block(checkpoint_path, saved_epoch, curriculum_epochs):
+    """TRAINING HISTORY: each epoch's mean training losses and the validation metrics checkpoints
+    are selected on, from the TensorBoard logs train.py writes beside the snapshot folder
+    (logs/<run>/tensorboard). A resumed run logs to a new folder, so its earlier epochs are in the
+    folder it was resumed from"""
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(checkpoint_path))), "tensorboard")
+    lines = ["TRAINING HISTORY  (one row per epoch)", "-" * 100]
+    history = {}
+    if os.path.isdir(folder):
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+        events = EventAccumulator(folder, size_guidance={"scalars": 0})
+        events.Reload()
+        logged = set(events.Tags()["scalars"])
+        for name, tag in HISTORY_TAGS:
+            for event in (events.Scalars(tag) if tag in logged else ()):
+                history.setdefault(event.step, {})[name] = event.value
+    if not history:
+        return lines + [f"  No training losses found: {folder} is missing or has none.", "=" * 80]
+
+    names = [name for name, _ in HISTORY_TAGS]
+    lines += [
+        f"  From {folder}",
+        "  Train: mean loss over the epoch's batches, with dropout on, as optimised (scaled units; the refiner",
+        f"  loss x {SCALE_FACTOR:g} is pixels). Val: pixels, every trajectory counts once.",
+        "  Overfitting: the training losses keep falling while the val columns stop improving and rise.",
+        f"  Up to epoch {curriculum_epochs} the goals are blended with the true endpoint and the ranker's loss is not in the",
+        "  total, so compare losses only after it.",
+        "",
+        f"  {'':>6}{'------------------ train ------------------':>45}{'-------------- val --------------':>38}",
+        f"  {'epoch':>6}" + "".join(f"{name:>9}" for name in names[:5]) + "  " + "".join(f"{name:>9}" for name in names[5:]),
+    ]
+    for epoch in sorted(history):
+        cells = [f"{history[epoch][name]:>9.{4 if i < 5 else 2}f}" if name in history[epoch] else f"{'--':>9}"
+                 for i, name in enumerate(names)]
+        lines.append(f"  {epoch:>6}" + "".join(cells[:5]) + "  " + "".join(cells[5:])
+                     + ("  <- this checkpoint" if epoch == saved_epoch else ""))
+    lines.append("")
+    after = [epoch for epoch in sorted(history) if epoch > curriculum_epochs]
+    for name in names:
+        values = [(history[epoch][name], epoch) for epoch in after if name in history[epoch]]
+        if values:
+            low, last = min(values), values[-1]
+            lines.append(f"  {('train ' if name in names[:5] else 'val ') + name:<16} lowest {low[0]:.4f} at epoch {low[1]}, "
+                         f"last {last[0]:.4f} at epoch {last[1]}")
+    lines.append("=" * 80)
+    return lines
+
+
 def evaluate(model, model_module, loader, args, device, agent_type_lis, length_lis, metric_type_lis):
     """One pass over the split. It reseeds first, so every pass draws the same sampling noise (a
     baseline's chains get the new checkpoint's noise). Returns the standard-metric meters, the
@@ -846,6 +966,8 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
             # comparison; s_n as the model computed it
             labels_np, masks_np = label_pos.cpu().numpy(), label_mask.cpu().numpy()
             ade_all, fde_all = chain_errors(pred_positions, labels_np, masks_np, scale_factor=SCALE_FACTOR)
+            cv_ade, cv_fde = chain_errors(constant_velocity(model_module, data, args.pred_len), labels_np,
+                                          masks_np, scale_factor=SCALE_FACTOR)
             chain_start = getattr(model, "last_chain_start", None)
             if chain_start is not None:
                 start_np = chain_start.cpu().numpy()
@@ -871,6 +993,9 @@ def evaluate(model, model_module, loader, args, device, agent_type_lis, length_l
                 "cls": agent_types.cpu().numpy(),
                 "ade": ade_all,                                                      # (N, K) px
                 "fde": fde_all,
+                "cv_ade": cv_ade[:, 0],                                              # (N,) px
+                "cv_fde": cv_fde[:, 0],
+                "scene": np.repeat([scene_of(video) for video in data["case_id_lis"]], data["pred_num_lis"]),
             })
 
             for type_idx, at in enumerate(agent_type_lis):
@@ -1213,10 +1338,12 @@ def main():
                         help="Path to the checkpoint, e.g. best_min_fde.pt or best_min_ade.pt")
     parser.add_argument("--data_folder", type=str, default="../sdd/",
                         help="Root SDD folder (contains train/ and test/)")
-    parser.add_argument("--split", type=str, default="val", choices=["val", "test"],
+    parser.add_argument("--split", type=str, default="val", choices=["train", "val", "test"],
                         help="'val' (default) = the TrajNet validation videos, safe to "
                              "run as often as you like. 'test' = the final holdout; "
-                             "run it once, at the end.")
+                             "run it once, at the end. 'train' = the videos the model was "
+                             "trained on: a check for overfitting, not a result; adds the "
+                             "training losses to the report.")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--num_worker", type=int, default=4)
     parser.add_argument("--gpu", type=int, default=0, help="-1 for CPU")
@@ -1226,8 +1353,8 @@ def main():
                              "train.py copied into an older run's log folder, must take the same settings")
     # Everything about the model is read from the checkpoint. The options below change how
     # --checkpoint is evaluated (not the baseline), each with its own report name.
-    parser.add_argument("--ddim_steps", type=int, default=DEFAULT_DDIM_STEPS,
-                        help="DDIM sampling step setting for evaluation (default: %(default)s)")
+    parser.add_argument("--ddim_steps", type=int, default=None,
+                        help="DDIM sampling step setting for evaluation (default: the checkpoint's own)")
     # Buses through the car weights: the checkpoint's setting by default; True on a checkpoint
     # trained without it tries that on the trained weights
     parser.add_argument("--bus_as_car", type=str, default=None)
@@ -1245,7 +1372,7 @@ def main():
                         help="another hdgt_full checkpoint (e.g. an ablation), evaluated on the same trajectories "
                              "with the same noise and compared with --checkpoint (CHECKPOINT vs BASELINE)")
     parser.add_argument("--baseline_ddim_steps", type=int, default=None,
-                        help=f"DDIM sampling step setting for the baseline (default: {DEFAULT_DDIM_STEPS})")
+                        help="DDIM sampling step setting for the baseline (default: its checkpoint's own)")
     parser.add_argument("--n_bootstrap", type=int, default=1000,
                         help="paired bootstrap resamples behind the comparison's 95%% intervals")
     parser.add_argument("--speed_steps", type=str, default="none",
@@ -1307,7 +1434,7 @@ def main():
     settings = trained_settings(checkpoint)
     comp = components_of(settings)
     pick_override = {key: getattr(args, key) for key in PICK_FLAGS if getattr(args, key) is not None}
-    ddim_steps = args.ddim_steps
+    ddim_steps = comp["ddim_steps"] if args.ddim_steps is None else args.ddim_steps
     overrides = {**pick_override, "ddim_steps": ddim_steps}
     if comp["prior_noise"] == "same start":
         print("ERROR: this checkpoint's prior started every chain at the same timestep, a version this code no "
@@ -1350,6 +1477,8 @@ def main():
     args.biker_top1_mean = flag_on(args.biker_top1_mean)
     on = lambda v: "ON" if v else "OFF"
     step_label = f", DDIM step setting={ddim_steps}" if comp["use_diffusion"] else ""
+    if comp["original_hdgt"]:
+        print("ORIGINAL HDGT (v0): regression + classification heads")
     print(f"Model loaded — prior={on(comp['use_prior'])}, goal predictor={comp['goal_predictor'] or 'OFF'}, "
           f"diffusion={on(comp['use_diffusion'])}{step_label}, refiner={on(comp['use_refiner'])}, ranker={ranker_desc}, "
           f"map nodes={on(comp['use_map_nodes'])}, map for the paths: {path_map_desc_of(comp)}, "
@@ -1362,7 +1491,7 @@ def main():
     del checkpoint
 
     # ------------------------------------------------------------------
-    # Load evaluation dataset (--split: val or test)
+    # Load evaluation dataset (--split: val, test or train)
     # ------------------------------------------------------------------
     test_files = resolve_split_files(args.data_folder, args.split)
     if len(test_files) == 0:
@@ -1376,6 +1505,8 @@ def main():
               "costs a little\nof its value as an unbiased estimate. Use --split val "
               "while iterating.")
         print("!" * 80)
+    elif args.split == "train":
+        print("\nEvaluating on the TRAINING videos: a check for overfitting, not a result.")
 
     print(f"\n{args.split.capitalize()} files ({len(test_files)}):")
     for f in test_files:
@@ -1421,7 +1552,7 @@ def main():
         # Everything about it from itself
         base_settings = trained_settings(base_checkpoint)
         base_goal_desc = goal_settings(base_settings)
-        base_steps = DEFAULT_DDIM_STEPS if args.baseline_ddim_steps is None else args.baseline_ddim_steps
+        base_steps = base_comp["ddim_steps"] if args.baseline_ddim_steps is None else args.baseline_ddim_steps
         base_model = build_model(model_module, base_checkpoint, base_settings, device, {"ddim_steps": base_steps})
         base_steps_desc = f", DDIM step setting={base_steps}" if base_comp["use_diffusion"] else ""
         base_ranker_desc = ranker_desc_of(base_comp)
@@ -1442,6 +1573,12 @@ def main():
     # ------------------------------------------------------------------
     lines = []
     sep  = "=" * 80
+    if args.split == "train":
+        leakage = "YES — these are the videos the model was trained on; a check for overfitting, not a result"
+    elif select_split == "val":
+        leakage = f"NONE — selected on val, evaluated on {args.split.upper()}"
+    else:
+        leakage = "YES — checkpoint was selected on TEST; these numbers are optimistic"
 
     lines += [
         sep,
@@ -1451,7 +1588,7 @@ def main():
         f"Saved epoch : {saved_epoch}",
         f"Selected on : {saved_metric} = {saved_val:.4f} px  "
         f"(on the {select_split.upper()} split)",
-        f"Leakage     : {'NONE — selected on val, evaluated on ' + args.split.upper() if select_split == 'val' else 'YES — checkpoint was selected on TEST; these numbers are optimistic'}",
+        f"Leakage     : {leakage}",
         f"Split       : SDD {TRACK_FOLDER}" + ("" if trained_split == TRACK_FOLDER else
                                               f" — WARNING: the checkpoint was trained on {trained_split}, "
                                               f"whose videos include these; the numbers are optimistic"),
@@ -1462,7 +1599,8 @@ def main():
         f"Prior       : {prior_desc_of(comp)}",
         f"Goal pred.  : {goal_desc}",
         f"Diffusion   : {diffusion_desc_of(comp, ddim_steps, getattr(model_module, 'PRIOR_STEP_REFERENCE', 30))}",
-        f"Refiner     : {'ON' if comp['use_refiner'] else 'OFF'}",
+        "Refiner     : " + ("the ORIGINAL HDGT decoder's own refinement steps" if comp["original_hdgt"]
+                            else "ON" if comp["use_refiner"] else "OFF"),
         f"Ranker      : {ranker_desc}",
         f"Map nodes   : {'ON (shapes in the encoder graph)' if comp['use_map_nodes'] else 'OFF'}",
         f"Map, paths  : {path_map_desc_of(comp)}",
@@ -1488,6 +1626,12 @@ def main():
     lines += comparison_block(new["recorder"], agent_type_lis, length_lis,
                               {"ADE": "ade", "FDE": "fde", "minADE": "min_ade", "minFDE": "min_fde"},
                               args.num_prediction, args.split)
+    # The scenes it was trained on: the train folder's, and without a val split the val folder's too
+    train_scenes = None
+    if trained_split == TRACK_FOLDER:
+        folders = ["train"] + (["val"] if select_split == "test" else [])
+        train_scenes = {scene_of(video) for name in folders for video in split_videos(args.data_folder, name)}
+    lines += scene_block(new["goal"], train_scenes)
 
     if new["use_ranker"]:
         lines += ranker_block(new["ranker_rows"], agent_type_lis, args.num_prediction, args.pred_len, ranker_desc)
@@ -1533,6 +1677,9 @@ def main():
                                                          f"goal predictor: {base_goal_desc}",
                                                          f"eval time {base['elapsed']:.1f}s{base_steps_desc}"]),
             same_ranking, goals_ok=new["use_goal_predictor"] and base["use_goal_predictor"])
+
+    if args.split == "train":
+        lines += training_history_block(args.checkpoint, saved_epoch, settings.get("goal_curriculum_epochs", 10))
 
     report = "\n".join(lines)
 
